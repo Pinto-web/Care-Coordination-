@@ -191,6 +191,60 @@ router.get('/feedback-labels', authenticate, authorize('doctor', 'hospital_admin
   } catch (err) { next(err); }
 });
 
+// GET /api/v1/caregiver/ml/metrics — Admin-only proxy to ML service live model metrics & telemetry
+router.get('/ml/metrics', authenticate, authorize('hospital_admin'), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const feedbackRows = await db
+      .select({ alertSeverity: alertFeedback.alertSeverity, label: alertFeedback.label })
+      .from(alertFeedback);
+    const eligibleFeedbackCount = feedbackRows.filter(
+      (r) => r.alertSeverity === 'LOW' || r.alertSeverity === 'MEDIUM',
+    ).length;
+
+    if (!env.ML_SERVICE_URL) {
+      res.json({
+        status: 'ml_service_not_configured',
+        eligibleFeedbackCount,
+        ml: null,
+      });
+      return;
+    }
+
+    try {
+      const mlRes = await fetch(`${env.ML_SERVICE_URL}/v1/metrics`, {
+        method: 'GET',
+        headers: {
+          ...(env.ML_API_KEY ? { 'X-ML-Api-Key': env.ML_API_KEY } : {}),
+        },
+        signal: AbortSignal.timeout(Math.max(env.ML_SERVICE_TIMEOUT_MS, 8_000)),
+      });
+      if (!mlRes.ok) {
+        res.json({
+          status: 'offline',
+          eligibleFeedbackCount,
+          error: `ML metrics returned HTTP ${mlRes.status}`,
+          ml: null,
+        });
+        return;
+      }
+      const mlJson = await mlRes.json();
+      res.json({
+        status: 'online',
+        eligibleFeedbackCount,
+        ml: mlJson,
+      });
+    } catch (fetchErr) {
+      res.json({
+        status: 'offline',
+        eligibleFeedbackCount,
+        error: (fetchErr as Error).message,
+        ml: null,
+      });
+    }
+  } catch (err) { next(err); }
+});
+
 // POST /api/v1/caregiver/ml/retrain — Admin-triggered closed-loop ML retraining from real caregiver feedback
 router.post('/ml/retrain', authenticate, authorize('hospital_admin'), async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -215,6 +269,7 @@ router.post('/ml/retrain', authenticate, authorize('hospital_admin'), async (req
       return;
     }
 
+    const nowMs = Date.now();
     const payload = {
       feedback_samples: eligible.map((r) => {
         let ctx: Record<string, unknown> = {};
@@ -225,17 +280,24 @@ router.post('/ml/retrain', authenticate, authorize('hospital_admin'), async (req
             ctx = {};
           }
         }
+        const ageDays = Math.max(0, Number(((nowMs - r.createdAt.getTime()) / 86_400_000).toFixed(2)));
         return {
           alertSeverity: r.alertSeverity,
-          triggerType: r.triggerType,
+          triggerType: typeof ctx.triggerType === 'string' ? ctx.triggerType : r.triggerType,
           label: r.label,
           responseTimeMins: r.responseTimeMins ?? null,
+          ageDays,
           ...(typeof ctx.totalAlertsLast24h === 'number' ? { totalAlertsLast24h: ctx.totalAlertsLast24h } : {}),
           ...(typeof ctx.unacknowledgedAlerts === 'number' ? { unacknowledgedAlerts: ctx.unacknowledgedAlerts } : {}),
           ...(typeof ctx.lastAcknowledgedMinsAgo === 'number' ? { lastAcknowledgedMinsAgo: ctx.lastAcknowledgedMinsAgo } : {}),
           ...(typeof ctx.adherenceRate7Day === 'number' ? { adherenceRate7Day: ctx.adherenceRate7Day } : {}),
+          ...(typeof ctx.adherenceRate30Day === 'number' ? { adherenceRate30Day: ctx.adherenceRate30Day } : {}),
+          ...(typeof ctx.adherenceDelta === 'number' ? { adherenceDelta: ctx.adherenceDelta } : {}),
           ...(typeof ctx.missedDosesToday === 'number' ? { missedDosesToday: ctx.missedDosesToday } : {}),
           ...(typeof ctx.hourOfDay === 'number' ? { hourOfDay: ctx.hourOfDay } : {}),
+          ...(typeof ctx.isQuietHours === 'boolean' ? { isQuietHours: ctx.isQuietHours } : {}),
+          ...(typeof ctx.isWeekend === 'boolean' ? { isWeekend: ctx.isWeekend } : {}),
+          ...(typeof ctx.caregiverActedRate30d === 'number' ? { caregiverActedRate30d: ctx.caregiverActedRate30d } : {}),
         };
       }),
     };

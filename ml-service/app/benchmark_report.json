@@ -3,32 +3,34 @@
     "patients": 30,
     "days": 30,
     "patient_days": 900,
-    "model_version": "v2-rf-sklearn"
+    "model_version": "v3-calibrated-histgradientboosting",
+    "algorithm": "Calibrated(HistGradientBoosting)"
   },
   "notification_volume": {
-    "naive_per_event_pushes": 1153,
-    "rules_consolidated_pushes": 704,
-    "proposed_rf_immediate_pushes": 363,
-    "proposed_rf_digest_batches": 98,
-    "proposed_rf_total_pushes": 461,
-    "reduction_vs_naive_pct": 60.02,
-    "reduction_vs_rules_only_pct": 34.52
+    "naive_per_event_pushes": 1167,
+    "rules_consolidated_pushes": 734,
+    "proposed_rf_immediate_pushes": 414,
+    "proposed_rf_digest_batches": 92,
+    "proposed_rf_total_pushes": 506,
+    "reduction_vs_naive_pct": 56.64,
+    "reduction_vs_rules_only_pct": 31.06
   },
   "low_medium_routing": {
-    "total": 639,
-    "SEND": 298,
-    "GROUP": 281,
-    "DEFER": 60
+    "total": 646,
+    "SEND": 326,
+    "GROUP": 298,
+    "DEFER": 22,
+    "low_confidence_fallbacks": 0
   },
   "safety_invariants": {
-    "high_critical_sos_total": 65,
-    "high_critical_sos_sent_immediately": 65,
+    "high_critical_sos_total": 88,
+    "high_critical_sos_sent_immediately": 88,
     "safety_immediate_delivery_pct": 100.0,
     "suppressed_critical_alerts": 0
   },
   "inference_latency_ms": {
-    "mean": 17.51,
-    "p95": 25.1,
-    "max": 59.13
+    "mean": 3.981,
+    "p95": 5.0,
+    "max": 7.885
   }
 }

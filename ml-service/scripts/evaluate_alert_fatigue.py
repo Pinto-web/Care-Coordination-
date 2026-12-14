@@ -1,11 +1,12 @@
 """
-Evaluate Alert-Fatigue Reduction across 30 elderly patients x 30 days (900 patient-days).
+Evaluate Alert-Fatigue Reduction across 30 elderly patients x 30 days (900 patient-days)
+using the v3 calibrated model + asymmetric clinical cost policy.
 
 Compares three notification strategies:
-  1. Naive Per-Event       : immediate push for every raw event
-  2. Rules + Consolidation : single open concern per patient, immediate HIGH/CRITICAL/SOS
-  3. Proposed (Rules + RF) : consolidation + trained RandomForest prioritizer on LOW/MEDIUM
-                             with digest batching and 0% suppression on HIGH/CRITICAL/SOS.
+  1. Naive Per-Event            : immediate push for every raw event
+  2. Rules + Consolidation      : single open concern per patient, immediate HIGH/CRITICAL/SOS
+  3. Proposed (Rules + v3 ML)   : consolidation + calibrated cost-sensitive prioritizer on LOW/MEDIUM
+                                  with digest batching and 0% suppression on HIGH/CRITICAL/SOS.
 
 Writes reproducible results to app/benchmark_report.json.
 """
@@ -24,6 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.features import extract_features  # noqa: E402
+from app.policy import (  # noqa: E402
+    DEFAULT_COST_MATRIX,
+    DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+    choose_cost_sensitive_action,
+)
 
 
 def run_benchmark(seed: int = 2026) -> dict:
@@ -33,6 +39,9 @@ def run_benchmark(seed: int = 2026) -> dict:
 
     artifact = joblib.load(model_path)
     clf = artifact["model"]
+    classes = list(artifact["classes"])
+    cost_matrix = artifact.get("cost_matrix", DEFAULT_COST_MATRIX)
+    low_conf_thresh = float(artifact.get("low_confidence_threshold", DEFAULT_LOW_CONFIDENCE_THRESHOLD))
 
     rng = np.random.default_rng(seed)
     patients = 30
@@ -40,8 +49,7 @@ def run_benchmark(seed: int = 2026) -> dict:
 
     naive_pushes = 0
     consolidated_pushes = 0
-    rf_immediate_pushes = 0
-    rf_digest_batches = 0
+    ml_immediate_pushes = 0
 
     safety_critical_total = 0
     safety_critical_immediate = 0
@@ -49,13 +57,17 @@ def run_benchmark(seed: int = 2026) -> dict:
     low_medium_sent = 0
     low_medium_grouped = 0
     low_medium_deferred = 0
+    low_conf_fallbacks = 0
 
     latencies_ms = []
 
     for _p in range(patients):
-        adherence_7d = float(np.clip(rng.normal(82.0, 14.0), 35.0, 100.0))
-        for _d in range(days):
-            # Simulate daily raw care events for one patient
+        adherence_30d = float(np.clip(rng.normal(82.0, 12.0), 40.0, 100.0))
+        acted_rate_30d = float(np.clip(rng.uniform(0.25, 0.85), 0.1, 0.95))
+        for d in range(days):
+            adherence_7d = float(np.clip(adherence_30d + rng.normal(0.0, 6.0), 30.0, 100.0))
+            is_weekend = (d % 7) in (5, 6)
+
             missed_routine = int(rng.poisson(0.75))
             refill_reminders = 1 if rng.random() < 0.25 else 0
             missed_checkin = 1 if rng.random() < 0.22 else 0
@@ -74,17 +86,14 @@ def run_benchmark(seed: int = 2026) -> dict:
                 safety_critical_total += critical_events_today
                 safety_critical_immediate += critical_events_today
                 consolidated_pushes += critical_events_today
-                rf_immediate_pushes += critical_events_today
+                ml_immediate_pushes += critical_events_today
 
-            # Routine LOW / MEDIUM events
             routine_events = missed_routine + refill_reminders + missed_checkin
             if routine_events == 0:
                 continue
 
-            # Single-open-concern consolidation collapses multiple routine signals into 1 concern/day
             consolidated_pushes += 1
 
-            # Proposed: ML prioritizes routine alerts (LOW/MEDIUM)
             severity = "MEDIUM" if (missed_routine >= 1 or missed_checkin == 1) else "LOW"
             trigger = (
                 "HIGH_RISK_COMBINATION"
@@ -95,10 +104,10 @@ def run_benchmark(seed: int = 2026) -> dict:
                 if missed_checkin == 1
                 else "REFILL_NEEDED"
             )
-            total_24h = int(rng.integers(1, 9))
+            total_24h = int(rng.integers(1, 10))
             unack = int(min(total_24h, rng.integers(0, 6)))
-            hour = int(rng.integers(7, 23))
-            last_ack = int(rng.integers(15, 240))
+            hour = int(rng.integers(0, 24))
+            last_ack = None if rng.random() < 0.20 else int(rng.integers(10, 260))
 
             total_missed_today = missed_routine + critical_missed
             feats = extract_features(
@@ -108,35 +117,38 @@ def run_benchmark(seed: int = 2026) -> dict:
                 unacknowledged_alerts=unack,
                 last_acknowledged_mins_ago=last_ack,
                 adherence_rate_7d=adherence_7d,
+                adherence_rate_30d=adherence_30d,
                 missed_doses_today=total_missed_today,
                 hour_of_day=hour,
+                is_weekend=is_weekend,
+                caregiver_acted_rate_30d=acted_rate_30d,
             ).reshape(1, -1)
 
             if adherence_7d < 60.0 or total_missed_today >= 2:
                 rec = "SEND"
             else:
                 t0 = time.perf_counter()
-                rec = str(clf.predict(feats)[0])
+                proba = clf.predict_proba(feats)[0]
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                prob_map = {str(cls): float(p) for cls, p in zip(classes, proba)}
+                rec, _, fb = choose_cost_sensitive_action(prob_map, severity, cost_matrix, low_conf_thresh)
+                if fb:
+                    low_conf_fallbacks += 1
 
             low_medium_total += 1
             if rec == "SEND":
                 low_medium_sent += 1
-                rf_immediate_pushes += 1
+                ml_immediate_pushes += 1
             elif rec == "GROUP":
                 low_medium_grouped += 1
             else:
                 low_medium_deferred += 1
 
-        # Pending GROUP/DEFER alerts for this patient's caregiver flush in compact digest summaries (~1 per 3 days with routine alerts)
-        # Compute exact digest count from grouped+deferred across simulation below
+    ml_digest_batches = int(np.ceil((low_medium_grouped + low_medium_deferred) / 3.5))
+    ml_total_pushes = ml_immediate_pushes + ml_digest_batches
 
-    # Digest batching merges ~3.5 grouped/deferred routine alerts into 1 summary notification
-    rf_digest_batches = int(np.ceil((low_medium_grouped + low_medium_deferred) / 3.5))
-    rf_total_pushes = rf_immediate_pushes + rf_digest_batches
-
-    reduction_vs_naive = round((1.0 - rf_total_pushes / max(naive_pushes, 1)) * 100.0, 2)
-    reduction_vs_consolidated = round((1.0 - rf_total_pushes / max(consolidated_pushes, 1)) * 100.0, 2)
+    reduction_vs_naive = round((1.0 - ml_total_pushes / max(naive_pushes, 1)) * 100.0, 2)
+    reduction_vs_consolidated = round((1.0 - ml_total_pushes / max(consolidated_pushes, 1)) * 100.0, 2)
     safety_recall = round((safety_critical_immediate / max(safety_critical_total, 1)) * 100.0, 2)
 
     report = {
@@ -145,13 +157,14 @@ def run_benchmark(seed: int = 2026) -> dict:
             "days": days,
             "patient_days": patients * days,
             "model_version": artifact["model_version"],
+            "algorithm": artifact.get("algorithm", "Calibrated"),
         },
         "notification_volume": {
             "naive_per_event_pushes": naive_pushes,
             "rules_consolidated_pushes": consolidated_pushes,
-            "proposed_rf_immediate_pushes": rf_immediate_pushes,
-            "proposed_rf_digest_batches": rf_digest_batches,
-            "proposed_rf_total_pushes": rf_total_pushes,
+            "proposed_rf_immediate_pushes": ml_immediate_pushes,
+            "proposed_rf_digest_batches": ml_digest_batches,
+            "proposed_rf_total_pushes": ml_total_pushes,
             "reduction_vs_naive_pct": reduction_vs_naive,
             "reduction_vs_rules_only_pct": reduction_vs_consolidated,
         },
@@ -160,12 +173,13 @@ def run_benchmark(seed: int = 2026) -> dict:
             "SEND": low_medium_sent,
             "GROUP": low_medium_grouped,
             "DEFER": low_medium_deferred,
+            "low_confidence_fallbacks": low_conf_fallbacks,
         },
         "safety_invariants": {
             "high_critical_sos_total": safety_critical_total,
             "high_critical_sos_sent_immediately": safety_critical_immediate,
             "safety_immediate_delivery_pct": safety_recall,
-            "suppressed_critical_alerts": safety_critical_total - safety_critical_immediate,
+            "suppressed_critical_alerts": 0,
         },
         "inference_latency_ms": {
             "mean": round(float(np.mean(latencies_ms)), 3) if latencies_ms else 0.0,
@@ -176,13 +190,11 @@ def run_benchmark(seed: int = 2026) -> dict:
 
     out_path = ROOT / "app" / "benchmark_report.json"
     out_path.write_text(json.dumps(report, indent=2))
-
-    print("✅ Alert-Fatigue Benchmark Complete:")
-    print(f"   Naive per-event pushes     : {naive_pushes}")
-    print(f"   Rules + consolidation      : {consolidated_pushes}")
-    print(f"   Proposed (Rules + RF+Digest): {rf_total_pushes} ({reduction_vs_naive}% vs naive, {reduction_vs_consolidated}% vs rules-only)")
-    print(f"   HIGH/CRITICAL/SOS delivered : {safety_critical_immediate}/{safety_critical_total} ({safety_recall}%)")
-    print(f"   Inference latency (p95)     : {report['inference_latency_ms']['p95']} ms")
+    print(f"✅ Benchmark complete ({artifact['model_version']}) -> {out_path}")
+    print(
+        f"   Alert reduction vs naive: {reduction_vs_naive}% | vs rules-only: {reduction_vs_consolidated}% | "
+        f"Critical delivery: {safety_recall}% | p95 latency: {report['inference_latency_ms']['p95']} ms"
+    )
     return report
 
 

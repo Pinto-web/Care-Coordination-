@@ -6,7 +6,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   useHospitals, useDoctors, useHospitalOverview, useHospitalPatientDirectory,
-  useAuditLogs, useRetrainMl,
+  useAuditLogs, useMlMetrics, useRetrainMl,
 } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
 
@@ -24,20 +24,22 @@ export default function HospitalAdminDashboard() {
   const { data: doctors, isLoading: loadD, refetch: refetchD, isRefetching: refD } = useDoctors(selectedHospital === 'All' ? undefined : selectedHospital);
   const { data: directory, isLoading: loadDir, refetch: refetchDir } = useHospitalPatientDirectory(selectedHospital);
   const { data: auditLogs = [], isLoading: loadAudit, refetch: refetchAudit } = useAuditLogs(auditFilter, activeTab === 'audit');
+  const { data: mlMetrics, refetch: refetchMl } = useMlMetrics();
   const retrainMl = useRetrainMl();
 
   const refreshing = refOv || refD;
   const onRefresh = async () => {
-    await Promise.all([refetchOv(), refetchD(), refetchDir(), activeTab === 'audit' ? refetchAudit() : Promise.resolve()]);
+    await Promise.all([refetchOv(), refetchD(), refetchDir(), refetchMl(), activeTab === 'audit' ? refetchAudit() : Promise.resolve()]);
   };
 
   const handleRetrain = async () => {
     try {
       const res = await retrainMl.mutateAsync();
+      const hm = res?.ml?.holdout_metrics;
       Alert.alert(
         '🧠 Adaptive ML Retrain',
         res?.status === 'retrained'
-          ? `Promoted ${res.ml?.model_version ?? 'new model'} using ${res.feedbackCount ?? 0} real caregiver feedback labels (Macro F1: ${res.ml?.holdout_metrics?.macro_f1 ?? '—'}).`
+          ? `Promoted ${res.ml?.model_version ?? 'new model'} using ${res.feedbackCount ?? 0} real caregiver labels (Macro F1: ${hm?.macro_f1 ?? '—'}, SEND Recall: ${hm?.send_recall !== undefined ? `${(hm.send_recall * 100).toFixed(1)}%` : '—'}).`
           : (res?.message ?? 'Retraining request completed.'),
       );
       if (activeTab === 'audit') void refetchAudit();
@@ -46,6 +48,12 @@ export default function HospitalAdminDashboard() {
       Alert.alert('ML Retrain', msg);
     }
   };
+
+  const mlCore = mlMetrics?.ml;
+  const mlStat = mlCore?.live_metrics ?? mlCore?.training_evaluation?.test_metrics;
+  const mlP95 = mlCore?.live_telemetry && mlCore.live_telemetry.latency_ms.window_size > 0
+    ? mlCore.live_telemetry.latency_ms.p95
+    : mlCore?.training_evaluation?.inference_latency?.p95_ms;
 
   const hospitalNames = ['All', ...((hospitals as Array<{ name: string }> | undefined) ?? []).map((h) => h.name)];
   const risk = overview?.riskDistribution ?? { LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 0 };
@@ -115,19 +123,96 @@ export default function HospitalAdminDashboard() {
               </View>
             </View>
 
-            {/* Closed-Loop Adaptive ML Retrain Card */}
+            {/* Closed-Loop Adaptive ML Retrain & Telemetry Card */}
             <View style={styles.mlCard}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.cardTitle}>🧠 Adaptive Alert-Fatigue ML</Text>
-                <Text style={styles.rowSub}>Retrain RandomForest using real caregiver feedback labels (HIGH/CRITICAL/SOS always excluded).</Text>
+              <View style={styles.mlHeaderRow}>
+                <View style={{ flex: 1 }}>
+                  <View style={styles.mlTitleRow}>
+                    <Text style={[styles.cardTitle, { marginBottom: 0 }]}>🧠 Adaptive Alert-Fatigue ML</Text>
+                    {mlMetrics && (
+                      <View
+                        style={[
+                          styles.mlStatusBadge,
+                          {
+                            backgroundColor:
+                              mlMetrics.status === 'online'
+                                ? Colors.takenBg
+                                : mlMetrics.status === 'offline'
+                                  ? Colors.mediumBg
+                                  : Colors.subtle,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.mlStatusText,
+                            {
+                              color:
+                                mlMetrics.status === 'online'
+                                  ? Colors.takenText
+                                  : mlMetrics.status === 'offline'
+                                    ? Colors.mediumText
+                                    : Colors.textMuted,
+                            },
+                          ]}
+                        >
+                          {mlMetrics.status === 'online' ? 'Online' : mlMetrics.status === 'offline' ? 'Offline' : 'Standby'}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text style={styles.rowSub}>
+                    {mlCore
+                      ? `${mlCore.algorithm ?? 'Calibrated ML'} • ${mlCore.model_version}`
+                      : 'Calibrated alert-fatigue model (HIGH/CRITICAL/SOS always excluded).'}
+                  </Text>
+                  <Text style={styles.rowMeta}>
+                    {mlMetrics?.eligibleFeedbackCount ?? 0} LOW/MEDIUM feedback label{(mlMetrics?.eligibleFeedbackCount ?? 0) === 1 ? '' : 's'} ready • HIGH/CRITICAL/SOS excluded
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={[styles.retrainBtn, retrainMl.isPending && { opacity: 0.6 }]}
+                  disabled={retrainMl.isPending}
+                  onPress={() => { void handleRetrain(); }}
+                >
+                  <Text style={styles.retrainBtnText}>{retrainMl.isPending ? '…' : 'Retrain'}</Text>
+                </TouchableOpacity>
               </View>
-              <TouchableOpacity
-                style={[styles.retrainBtn, retrainMl.isPending && { opacity: 0.6 }]}
-                disabled={retrainMl.isPending}
-                onPress={() => { void handleRetrain(); }}
-              >
-                <Text style={styles.retrainBtnText}>{retrainMl.isPending ? '…' : 'Retrain'}</Text>
-              </TouchableOpacity>
+
+              {mlStat && (
+                <View style={styles.mlMetricsRow}>
+                  <View style={styles.mlMetricBox}>
+                    <Text style={styles.mlMetricVal}>
+                      {mlStat.macro_f1 !== undefined ? `${(mlStat.macro_f1 * 100).toFixed(1)}%` : '—'}
+                    </Text>
+                    <Text style={styles.mlMetricLabel}>Macro F1</Text>
+                  </View>
+                  <View style={styles.mlMetricBox}>
+                    <Text style={[styles.mlMetricVal, { color: Colors.takenText }]}>
+                      {mlStat.send_recall !== undefined ? `${(mlStat.send_recall * 100).toFixed(1)}%` : '—'}
+                    </Text>
+                    <Text style={styles.mlMetricLabel}>SEND Recall</Text>
+                  </View>
+                  <View style={styles.mlMetricBox}>
+                    <Text style={[styles.mlMetricVal, { color: (mlStat.send_to_defer_rate ?? 0) <= 0.02 ? Colors.takenText : Colors.criticalText }]}>
+                      {mlStat.send_to_defer_rate !== undefined ? `${(mlStat.send_to_defer_rate * 100).toFixed(1)}%` : '—'}
+                    </Text>
+                    <Text style={styles.mlMetricLabel}>SEND→DEFER</Text>
+                  </View>
+                  <View style={styles.mlMetricBox}>
+                    <Text style={styles.mlMetricVal}>
+                      {mlStat.brier_score !== undefined ? mlStat.brier_score.toFixed(2) : '—'}
+                    </Text>
+                    <Text style={styles.mlMetricLabel}>Brier{mlP95 !== undefined ? ` • ${mlP95.toFixed(0)}ms` : ''}</Text>
+                  </View>
+                </View>
+              )}
+
+              {mlCore?.live_telemetry && mlCore.live_telemetry.requests_total > 0 && (
+                <Text style={styles.rowMeta}>
+                  Live inferences: {mlCore.live_telemetry.requests_total} (SEND {(mlCore.live_telemetry.strategy_shares.SEND * 100).toFixed(0)}% • GROUP {(mlCore.live_telemetry.strategy_shares.GROUP * 100).toFixed(0)}% • DEFER {(mlCore.live_telemetry.strategy_shares.DEFER * 100).toFixed(0)}%)
+                </Text>
+              )}
             </View>
           </>
         )}
@@ -308,7 +393,15 @@ const createStyles = (Colors: ThemeColors) => StyleSheet.create({
   kpiVal: { fontSize: FontSize.xxl, fontWeight: '800' },
   kpiLabel: { fontSize: 11, color: Colors.textMuted, fontWeight: '600', textAlign: 'center', marginTop: 2 },
   card: { backgroundColor: Colors.card, borderRadius: Radius.lg, borderWidth: 1, borderColor: Colors.border, padding: Spacing.md, marginBottom: Spacing.md, ...Shadow.sm },
-  mlCard: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, backgroundColor: Colors.card, borderRadius: Radius.lg, borderWidth: 1, borderColor: Colors.border, padding: Spacing.md, marginBottom: Spacing.md, ...Shadow.sm },
+  mlCard: { backgroundColor: Colors.card, borderRadius: Radius.lg, borderWidth: 1, borderColor: Colors.border, padding: Spacing.md, marginBottom: Spacing.md, gap: Spacing.sm, ...Shadow.sm },
+  mlHeaderRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  mlTitleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, flexWrap: 'wrap' },
+  mlStatusBadge: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: Radius.full },
+  mlStatusText: { fontSize: 10, fontWeight: '800' },
+  mlMetricsRow: { flexDirection: 'row', gap: Spacing.xs },
+  mlMetricBox: { flex: 1, backgroundColor: Colors.subtle, borderRadius: Radius.md, paddingVertical: 8, paddingHorizontal: 6, alignItems: 'center' },
+  mlMetricVal: { fontSize: FontSize.sm, fontWeight: '800', color: Colors.textMain },
+  mlMetricLabel: { fontSize: 10, fontWeight: '600', color: Colors.textMuted, marginTop: 2, textAlign: 'center' },
   retrainBtn: { backgroundColor: Colors.indigo, borderRadius: Radius.full, paddingHorizontal: 14, paddingVertical: 9 },
   retrainBtnText: { color: Colors.white, fontWeight: '800', fontSize: FontSize.xs },
   cardTitle: { fontSize: FontSize.sm, fontWeight: '800', color: Colors.textMain, marginBottom: Spacing.sm },

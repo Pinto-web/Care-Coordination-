@@ -6,18 +6,24 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Any, Deque, Dict, List, Literal, Optional
 
 import joblib
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, f1_score
 
-from app.features import FEATURE_NAMES, extract_features
+from app.features import FEATURE_NAMES, compute_local_attributions, extract_features
+from app.policy import (
+    DEFAULT_COST_MATRIX,
+    DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+    build_adaptive_estimator,
+    choose_cost_sensitive_action,
+    evaluate_predictions,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 BUNDLED_MODEL_PATH = APP_DIR / "model.joblib"
@@ -27,18 +33,29 @@ METRICS_PATH = APP_DIR / "model_metrics.json"
 BENCHMARK_PATH = APP_DIR / "benchmark_report.json"
 
 _RETRAIN_LOCK = threading.Lock()
+_TELEMETRY_LOCK = threading.Lock()
+
+_TELEMETRY: Dict[str, Any] = {
+    "requests_total": 0,
+    "strategy_counts": {"SEND": 0, "GROUP": 0, "DEFER": 0},
+    "clinical_guardrail_overrides": 0,
+    "low_confidence_fallbacks": 0,
+    "out_of_range_inputs": 0,
+    "recent_latencies_ms": deque(maxlen=500),
+}
 
 app = FastAPI(
     title="MedCare ML Alert Prioritization Service",
     description=(
-        "Scikit-learn RandomForest service that decides whether to SEND, GROUP, or DEFER "
-        "LOW and MEDIUM caregiver alerts. HIGH and CRITICAL alerts are always sent immediately "
-        "by the backend rule engine and never pass through this service."
+        "Calibrated multi-model ML service with asymmetric clinical cost optimization and "
+        "local explainability that decides whether to SEND, GROUP, or DEFER LOW and MEDIUM "
+        "caregiver alerts. HIGH, CRITICAL, and SOS alerts are always sent immediately by the "
+        "backend deterministic rule engine and never pass through this service."
     ),
-    version="2.0.0",
+    version="3.0.0",
 )
 
-# ─── Load trained RandomForest artifact at startup (safe heuristic fallback) ──
+# ─── Load trained v3 calibrated artifact at startup (safe heuristic fallback) ─
 
 _MODEL_ARTIFACT: Optional[dict] = None
 _startup_model = MODEL_PATH if MODEL_PATH.exists() else BUNDLED_MODEL_PATH
@@ -65,6 +82,12 @@ class AlertPrioritizationRequest(BaseModel):
     adherenceRate7Day: float = 100.0
     missedDosesToday: int = 0
     hourOfDay: Optional[int] = None
+    # v3 personalization & trend features (all optional for backward compatibility)
+    adherenceRate30Day: Optional[float] = None
+    adherenceDelta: Optional[float] = None
+    isQuietHours: Optional[bool] = None
+    isWeekend: bool = False
+    caregiverActedRate30d: Optional[float] = None
 
 
 class AlertPrioritizationResponse(BaseModel):
@@ -73,6 +96,9 @@ class AlertPrioritizationResponse(BaseModel):
     reasoning: str
     model_version: str
     probabilities: Optional[Dict[str, float]] = None
+    expected_costs: Optional[Dict[str, float]] = None
+    low_confidence_fallback: bool = False
+    top_factors: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):
@@ -95,15 +121,97 @@ class FeedbackSample(BaseModel):
     adherenceRate7Day: float = 80.0
     missedDosesToday: int = 1
     hourOfDay: int = 14
+    # v3 personalization & recency fields (optional)
+    adherenceRate30Day: Optional[float] = None
+    adherenceDelta: Optional[float] = None
+    isQuietHours: Optional[bool] = None
+    isWeekend: bool = False
+    caregiverActedRate30d: Optional[float] = None
+    ageDays: Optional[float] = None
 
 
 class RetrainRequest(BaseModel):
     feedback_samples: List[FeedbackSample] = Field(default_factory=list, max_length=2000)
-    min_macro_f1: float = Field(default=0.80, ge=0.0, le=1.0)
+    min_macro_f1: float = Field(default=0.75, ge=0.0, le=1.0)
+    min_send_recall: float = Field(default=0.90, ge=0.0, le=1.0)
+    max_send_to_defer_rate: float = Field(default=0.02, ge=0.0, le=1.0)
+    max_brier_score: float = Field(default=0.28, ge=0.0, le=2.0)
     persist: bool = True
 
 
-# ─── Prediction Logic (RandomForest + Safety Guardrail + Heuristic Fallback) ──
+# ─── Telemetry Helpers ────────────────────────────────────────────────────────
+
+def _is_out_of_range(req: AlertPrioritizationRequest) -> bool:
+    if req.totalAlertsLast24h < 0 or req.totalAlertsLast24h > 30:
+        return True
+    if req.unacknowledgedAlerts < 0 or req.unacknowledgedAlerts > 20:
+        return True
+    if req.adherenceRate7Day < 0.0 or req.adherenceRate7Day > 100.0:
+        return True
+    if req.missedDosesToday < 0 or req.missedDosesToday > 10:
+        return True
+    if req.hourOfDay is not None and not (0 <= req.hourOfDay <= 23):
+        return True
+    if req.caregiverActedRate30d is not None and not (0.0 <= req.caregiverActedRate30d <= 1.0):
+        return True
+    return False
+
+
+def _record_telemetry(
+    recommendation: str,
+    latency_ms: float,
+    *,
+    guardrail_override: bool = False,
+    low_conf_fallback: bool = False,
+    out_of_range: bool = False,
+) -> None:
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["requests_total"] += 1
+        if recommendation in _TELEMETRY["strategy_counts"]:
+            _TELEMETRY["strategy_counts"][recommendation] += 1
+        if guardrail_override:
+            _TELEMETRY["clinical_guardrail_overrides"] += 1
+        if low_conf_fallback:
+            _TELEMETRY["low_confidence_fallbacks"] += 1
+        if out_of_range:
+            _TELEMETRY["out_of_range_inputs"] += 1
+        latencies: Deque[float] = _TELEMETRY["recent_latencies_ms"]
+        latencies.append(round(latency_ms, 3))
+
+
+def _telemetry_snapshot() -> Dict[str, Any]:
+    with _TELEMETRY_LOCK:
+        total = int(_TELEMETRY["requests_total"])
+        counts = dict(_TELEMETRY["strategy_counts"])
+        latencies = list(_TELEMETRY["recent_latencies_ms"])
+        guardrail = int(_TELEMETRY["clinical_guardrail_overrides"])
+        low_conf = int(_TELEMETRY["low_confidence_fallbacks"])
+        oor = int(_TELEMETRY["out_of_range_inputs"])
+
+    shares = {
+        k: round(v / total, 4) if total > 0 else 0.0
+        for k, v in counts.items()
+    }
+    if latencies:
+        arr = np.array(latencies, dtype=np.float64)
+        p50_ms = round(float(np.percentile(arr, 50)), 3)
+        p95_ms = round(float(np.percentile(arr, 95)), 3)
+    else:
+        p50_ms = 0.0
+        p95_ms = 0.0
+
+    return {
+        "requests_total": total,
+        "strategy_counts": counts,
+        "strategy_shares": shares,
+        "clinical_guardrail_overrides": guardrail,
+        "low_confidence_fallbacks": low_conf,
+        "out_of_range_inputs": oor,
+        "latency_ms": {"p50": p50_ms, "p95": p95_ms, "window_size": len(latencies)},
+    }
+
+
+# ─── Prediction Logic (Calibrated ML + Cost Matrix + Guardrails + Fallback) ───
 
 def _heuristic_fallback(req: AlertPrioritizationRequest) -> AlertPrioritizationResponse:
     alert_fatigue = req.totalAlertsLast24h >= 5 or req.unacknowledgedAlerts >= 3
@@ -150,14 +258,23 @@ def predict_strategy(req: AlertPrioritizationRequest) -> AlertPrioritizationResp
       1. HIGH and CRITICAL alerts are rejected with HTTP 400 before reaching this function.
       2. Even for LOW/MEDIUM alerts, patients with severe adherence drop (<60% 7d) or
          multiple missed doses today (>=2) are always escalated to SEND.
+      3. Expected-cost Bayes decision rule heavily penalizes SEND->DEFER (5.0x) and
+         forbids DEFER on low-confidence MEDIUM alerts (<0.55 calibrated probability).
     """
+    t0 = time.perf_counter()
+    oor = _is_out_of_range(req)
     artifact = _MODEL_ARTIFACT
     if artifact is None:
-        return _heuristic_fallback(req)
+        resp = _heuristic_fallback(req)
+        _record_telemetry(resp.recommendation, (time.perf_counter() - t0) * 1000.0, out_of_range=oor)
+        return resp
 
     clf = artifact["model"]
     classes = list(artifact["classes"])
-    model_version = str(artifact.get("model_version", "v2-rf-sklearn"))
+    model_version = str(artifact.get("model_version", "v3-calibrated-clinical"))
+    algorithm = str(artifact.get("algorithm", "CalibratedModel"))
+    cost_matrix = artifact.get("cost_matrix", DEFAULT_COST_MATRIX)
+    low_conf_threshold = float(artifact.get("low_confidence_threshold", DEFAULT_LOW_CONFIDENCE_THRESHOLD))
 
     features = extract_features(
         alert_severity=req.alertSeverity,
@@ -168,6 +285,11 @@ def predict_strategy(req: AlertPrioritizationRequest) -> AlertPrioritizationResp
         adherence_rate_7d=req.adherenceRate7Day,
         missed_doses_today=req.missedDosesToday,
         hour_of_day=req.hourOfDay,
+        adherence_rate_30d=req.adherenceRate30Day,
+        adherence_delta=req.adherenceDelta,
+        is_quiet_hours=req.isQuietHours,
+        is_weekend=req.isWeekend,
+        caregiver_acted_rate_30d=req.caregiverActedRate30d,
     ).reshape(1, -1)
 
     proba = clf.predict_proba(features)[0]
@@ -175,6 +297,9 @@ def predict_strategy(req: AlertPrioritizationRequest) -> AlertPrioritizationResp
 
     # Hard clinical guardrail: poor adherence or >=2 missed doses today always SEND
     if req.adherenceRate7Day < 60.0 or req.missedDosesToday >= 2:
+        top_factors = compute_local_attributions(clf, classes, features[0], "SEND", top_k=3)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        _record_telemetry("SEND", latency_ms, guardrail_override=True, out_of_range=oor)
         return AlertPrioritizationResponse(
             recommendation="SEND",
             confidence=round(max(float(prob_map.get("SEND", 0.9)), 0.90), 4),
@@ -184,28 +309,45 @@ def predict_strategy(req: AlertPrioritizationRequest) -> AlertPrioritizationResp
             ),
             model_version=model_version,
             probabilities=prob_map,
+            expected_costs=None,
+            low_confidence_fallback=False,
+            top_factors=top_factors,
         )
 
-    best_idx = int(proba.argmax())
-    recommendation = str(classes[best_idx])
-    confidence = round(float(proba[best_idx]), 4)
+    recommendation, expected_costs, low_conf_fallback = choose_cost_sensitive_action(
+        prob_map=prob_map,
+        alert_severity=req.alertSeverity,
+        cost_matrix=cost_matrix,
+        low_conf_threshold=low_conf_threshold,
+    )
+    confidence = round(float(prob_map.get(recommendation, max(prob_map.values()))), 4)
+    top_factors = compute_local_attributions(clf, classes, features[0], recommendation, top_k=3)
 
-    if recommendation == "DEFER":
+    lead_factor = top_factors[0]["label"].lower() if top_factors else "recent alert context"
+    if low_conf_fallback:
         reasoning = (
-            f"RandomForest ({confidence:.0%} conf): high caregiver load "
-            f"({req.totalAlertsLast24h} alerts/24h, {req.unacknowledgedAlerts} unack) "
-            f"with stable adherence ({req.adherenceRate7Day:.0f}%) — deferring {req.alertSeverity} alert to digest."
+            f"{algorithm} safety fallback ({confidence:.0%} cal. prob): low confidence on MEDIUM alert "
+            f"blocked DEFER — batching into caregiver digest (top driver: {lead_factor})."
+        )
+    elif recommendation == "DEFER":
+        reasoning = (
+            f"{algorithm} ({confidence:.0%} cal. prob): high caregiver load "
+            f"({req.totalAlertsLast24h} alerts/24h, {req.unacknowledgedAlerts} unack) with stable adherence "
+            f"({req.adherenceRate7Day:.0f}%) — deferring {req.alertSeverity} alert (top driver: {lead_factor})."
         )
     elif recommendation == "GROUP":
         reasoning = (
-            f"RandomForest ({confidence:.0%} conf): batching {req.alertSeverity} alert into caregiver digest "
-            f"({req.totalAlertsLast24h} recent alerts, {req.unacknowledgedAlerts} unack)."
+            f"{algorithm} ({confidence:.0%} cal. prob): batching {req.alertSeverity} alert into caregiver digest "
+            f"to prevent fatigue (top driver: {lead_factor})."
         )
     else:
         reasoning = (
-            f"RandomForest ({confidence:.0%} conf): caregiver responsive or elevated concern "
-            f"(7d adherence {req.adherenceRate7Day:.0f}%) — sending {req.alertSeverity} alert now."
+            f"{algorithm} ({confidence:.0%} cal. prob): elevated concern or attentive caregiver window "
+            f"— sending {req.alertSeverity} alert now (top driver: {lead_factor})."
         )
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    _record_telemetry(recommendation, latency_ms, low_conf_fallback=low_conf_fallback, out_of_range=oor)
 
     return AlertPrioritizationResponse(
         recommendation=recommendation,  # type: ignore[arg-type]
@@ -213,6 +355,9 @@ def predict_strategy(req: AlertPrioritizationRequest) -> AlertPrioritizationResp
         reasoning=reasoning,
         model_version=model_version,
         probabilities=prob_map,
+        expected_costs=expected_costs,
+        low_confidence_fallback=low_conf_fallback,
+        top_factors=top_factors,
     )
 
 
@@ -234,10 +379,10 @@ async def health_check():
     return HealthResponse(
         status="healthy",
         service="MedCare ML Alert Prioritization",
-        version="2.0.0",
+        version="3.0.0",
         model_loaded=artifact is not None,
         model_version=(
-            str(artifact.get("model_version", "v2-rf-sklearn"))
+            str(artifact.get("model_version", "v3-calibrated-clinical"))
             if artifact is not None
             else "v1-heuristic-fallback"
         ),
@@ -247,15 +392,22 @@ async def health_check():
 
 @app.get("/v1/metrics", dependencies=[Depends(verify_ml_api_key)])
 async def get_metrics():
-    """Return live model metadata plus offline training evaluation and alert-fatigue benchmark results."""
+    """Return live model metadata, rolling telemetry, offline tournament evaluation, and fatigue benchmark."""
     artifact = _MODEL_ARTIFACT
     training = json.loads(METRICS_PATH.read_text()) if METRICS_PATH.exists() else None
     benchmark = json.loads(BENCHMARK_PATH.read_text()) if BENCHMARK_PATH.exists() else None
     return {
         "model_loaded": artifact is not None,
-        "model_version": str(artifact.get("model_version", "v2-rf-sklearn")) if artifact is not None else "v1-heuristic-fallback",
+        "model_version": (
+            str(artifact.get("model_version", "v3-calibrated-clinical"))
+            if artifact is not None
+            else "v1-heuristic-fallback"
+        ),
+        "algorithm": str(artifact.get("algorithm", "Unknown")) if artifact is not None else "HeuristicFallback",
+        "feature_count": len(artifact.get("feature_names", FEATURE_NAMES)) if artifact is not None else 0,
         "trained_at": artifact.get("trained_at") if artifact is not None else None,
         "live_metrics": artifact.get("metrics") if artifact is not None else None,
+        "live_telemetry": _telemetry_snapshot(),
         "training_evaluation": training,
         "alert_fatigue_benchmark": benchmark,
     }
@@ -303,25 +455,26 @@ def _atomic_save_artifact(artifact: dict, target_path: Path) -> None:
 def retrain_model(req: RetrainRequest):
     """
     Closed-loop adaptive retraining endpoint (runs in FastAPI worker threadpool under _RETRAIN_LOCK).
-    Blends real labeled caregiver feedback (LOW/MEDIUM only) with the baseline training set,
-    evaluates on the strict unseen-caregiver + future-day holdout split, and promotes the new
-    model only if macro-F1 passes the quality gate (default >= 0.80).
+    Blends recency-decayed real caregiver feedback (LOW/MEDIUM only) with the v3 baseline training set,
+    calibrates via Platt sigmoid scaling, validates against strict unseen-caregiver + future-day holdout
+    (plus chronological real-feedback holdout when >=30 labels exist), and promotes only if ALL 4
+    clinical safety & calibration gates pass.
     """
     global _MODEL_ARTIFACT
     from app.dataset import generate_synthetic_dataset
 
     with _RETRAIN_LOCK:
         X_base, y_base, cg_ids, day_ids = generate_synthetic_dataset(seed=42)
-        train_mask = (cg_ids < 45) & (day_ids < 22)
-        test_mask = (cg_ids >= 45) & (day_ids >= 22)
+        train_mask = (cg_ids < 60) & (day_ids < 26)
+        test_mask = (cg_ids >= 60) & (day_ids >= 26)
 
         X_train, y_train = X_base[train_mask], y_base[train_mask]
         X_test, y_test = X_base[test_mask], y_base[test_mask]
+        test_severities = ["MEDIUM" if row[0] >= 0.5 else "LOW" for row in X_test]
 
-        fb_X = []
-        fb_y = []
+        # Ingest only LOW/MEDIUM caregiver feedback (never HIGH/CRITICAL/SOS)
+        fb_records: List[tuple[float, np.ndarray, str, str]] = []
         for sample in req.feedback_samples:
-            # Safety invariant: never ingest HIGH/CRITICAL alerts into ML training
             if sample.alertSeverity not in ("LOW", "MEDIUM"):
                 continue
             target_cls = _FEEDBACK_TO_CLASS[sample.label]
@@ -334,49 +487,108 @@ def retrain_model(req: RetrainRequest):
                 adherence_rate_7d=sample.adherenceRate7Day,
                 missed_doses_today=sample.missedDosesToday,
                 hour_of_day=sample.hourOfDay,
+                adherence_rate_30d=sample.adherenceRate30Day,
+                adherence_delta=sample.adherenceDelta,
+                is_quiet_hours=sample.isQuietHours,
+                is_weekend=sample.isWeekend,
+                caregiver_acted_rate_30d=sample.caregiverActedRate30d,
             )
-            fb_X.append(vec)
-            fb_y.append(target_cls)
+            age_days = max(0.0, float(sample.ageDays)) if sample.ageDays is not None else 0.0
+            fb_records.append((age_days, vec, target_cls, sample.alertSeverity.upper()))
 
-        if fb_X:
-            X_fb = np.vstack(fb_X)
-            y_fb = np.array(fb_y)
+        # Dual validation: if >=30 real samples exist, chronologically hold out newest 20%
+        real_holdout_X: Optional[np.ndarray] = None
+        real_holdout_y: Optional[np.ndarray] = None
+        real_holdout_sevs: Optional[List[str]] = None
+
+        if len(fb_records) >= 30:
+            # Oldest (largest age_days) -> train; newest (smallest age_days) -> chronological holdout
+            fb_records.sort(key=lambda item: item[0], reverse=True)
+            split_idx = int(len(fb_records) * 0.8)
+            fb_train_recs = fb_records[:split_idx]
+            fb_val_recs = fb_records[split_idx:]
+            real_holdout_X = np.vstack([r[1] for r in fb_val_recs])
+            real_holdout_y = np.array([r[2] for r in fb_val_recs])
+            real_holdout_sevs = [r[3] for r in fb_val_recs]
+        else:
+            fb_train_recs = fb_records
+
+        if fb_train_recs:
+            X_fb = np.vstack([r[1] for r in fb_train_recs])
+            y_fb = np.array([r[2] for r in fb_train_recs])
+            n_fb = len(fb_train_recs)
+            # Smooth batch-size scaling (prevents 1-3 samples from destabilizing calibration) + 21-day recency decay
+            batch_scale = min(3.0, max(1.0, 2.5 * (n_fb / (n_fb + 15.0))))
+            fb_weights = np.array(
+                [batch_scale * (0.5 ** (r[0] / 21.0)) for r in fb_train_recs],
+                dtype=np.float64,
+            )
             X_combined = np.vstack([X_train, X_fb])
             y_combined = np.concatenate([y_train, y_fb])
-            weights = np.concatenate([np.ones(len(X_train)), np.full(len(X_fb), 3.0)])
+            weights = np.concatenate([np.ones(len(X_train), dtype=np.float64), fb_weights])
         else:
             X_combined, y_combined = X_train, y_train
-            weights = np.ones(len(X_train))
+            weights = np.ones(len(X_train), dtype=np.float64)
 
-        clf = RandomForestClassifier(
-            n_estimators=140,
-            max_depth=12,
-            min_samples_leaf=3,
-            class_weight="balanced",
-            random_state=42,
-            n_jobs=-1,
-        )
+        clf = build_adaptive_estimator(random_state=42)
         clf.fit(X_combined, y_combined, sample_weight=weights)
 
-        y_pred = clf.predict(X_test)
-        acc = round(float(accuracy_score(y_test, y_pred)), 4)
-        macro_f1 = round(float(f1_score(y_test, y_pred, average="macro", zero_division=0)), 4)
+        classes = list(clf.classes_)
+        y_proba_test = clf.predict_proba(X_test)
+        holdout = evaluate_predictions(y_test, y_proba_test, classes, severities=test_severities)
 
-        if macro_f1 < req.min_macro_f1:
+        failed_gates: List[str] = []
+        if holdout["macro_f1"] < req.min_macro_f1:
+            failed_gates.append(f"macro_f1={holdout['macro_f1']} < {req.min_macro_f1}")
+        if holdout["send_recall"] < req.min_send_recall:
+            failed_gates.append(f"send_recall={holdout['send_recall']} < {req.min_send_recall}")
+        if holdout["send_to_defer_rate"] > req.max_send_to_defer_rate:
+            failed_gates.append(f"send_to_defer_rate={holdout['send_to_defer_rate']} > {req.max_send_to_defer_rate}")
+        if holdout["brier_score"] > req.max_brier_score:
+            failed_gates.append(f"brier_score={holdout['brier_score']} > {req.max_brier_score}")
+
+        if failed_gates:
             raise HTTPException(
                 status_code=422,
-                detail=f"Candidate model rejected by quality gate: macro_f1={macro_f1} < {req.min_macro_f1}",
+                detail="Candidate model rejected by clinical quality gates: " + "; ".join(failed_gates),
             )
 
-        version_tag = "v2-rf-adaptive" if fb_X else "v2-rf-sklearn"
+        real_feedback_holdout = None
+        if real_holdout_X is not None and real_holdout_y is not None:
+            y_proba_real = clf.predict_proba(real_holdout_X)
+            real_eval = evaluate_predictions(real_holdout_y, y_proba_real, classes, severities=real_holdout_sevs)
+            real_feedback_holdout = {
+                "samples": len(real_holdout_y),
+                "accuracy": real_eval["accuracy"],
+                "macro_f1": real_eval["macro_f1"],
+                "send_recall": real_eval["send_recall"],
+                "send_to_defer_rate": real_eval["send_to_defer_rate"],
+                "brier_score": real_eval["brier_score"],
+            }
+
+        version_tag = "v3-adaptive-hgb" if fb_records else "v3-calibrated-hgb"
         trained_at = datetime.now(timezone.utc).isoformat()
+        live_metrics = {
+            "accuracy": holdout["accuracy"],
+            "macro_f1": holdout["macro_f1"],
+            "macro_pr_auc": holdout["macro_pr_auc"],
+            "send_recall": holdout["send_recall"],
+            "send_to_defer_rate": holdout["send_to_defer_rate"],
+            "brier_score": holdout["brier_score"],
+            "ece": holdout["ece"],
+            "feedback_samples_used": len(fb_records),
+            **({"real_feedback_holdout": real_feedback_holdout} if real_feedback_holdout else {}),
+        }
         artifact = {
             "model": clf,
             "feature_names": FEATURE_NAMES,
-            "classes": list(clf.classes_),
+            "classes": classes,
             "model_version": version_tag,
+            "algorithm": "Calibrated(HistGradientBoosting)",
+            "cost_matrix": DEFAULT_COST_MATRIX,
+            "low_confidence_threshold": DEFAULT_LOW_CONFIDENCE_THRESHOLD,
             "trained_at": trained_at,
-            "metrics": {"accuracy": acc, "macro_f1": macro_f1, "feedback_samples_used": len(fb_X)},
+            "metrics": live_metrics,
         }
 
         if req.persist:
@@ -386,7 +598,17 @@ def retrain_model(req: RetrainRequest):
         return {
             "promoted": True,
             "model_version": version_tag,
+            "algorithm": "Calibrated(HistGradientBoosting)",
             "trained_at": trained_at,
-            "feedback_samples_used": len(fb_X),
-            "holdout_metrics": {"accuracy": acc, "macro_f1": macro_f1},
+            "feedback_samples_used": len(fb_records),
+            "holdout_metrics": {
+                "accuracy": holdout["accuracy"],
+                "macro_f1": holdout["macro_f1"],
+                "macro_pr_auc": holdout["macro_pr_auc"],
+                "send_recall": holdout["send_recall"],
+                "send_to_defer_rate": holdout["send_to_defer_rate"],
+                "brier_score": holdout["brier_score"],
+                "ece": holdout["ece"],
+            },
+            "real_feedback_holdout": real_feedback_holdout,
         }

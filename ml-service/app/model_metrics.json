@@ -1,29 +1,78 @@
 {
-  "model_version": "v2-rf-sklearn",
-  "algorithm": "RandomForestClassifier",
-  "trained_at": "2026-12-06T03:29:44.938653+00:00",
+  "model_version": "v3-calibrated-histgradientboosting",
+  "algorithm": "Calibrated(HistGradientBoosting)",
+  "winner_composite_score": 0.8423,
+  "trained_at": "2026-12-14T14:58:40.678475+00:00",
+  "feature_count": 20,
+  "feature_names": [
+    "severity_is_medium",
+    "trigger_missed_medication",
+    "trigger_refill_needed",
+    "trigger_checkin_missed",
+    "trigger_high_risk_combination",
+    "trigger_wellness_symptom",
+    "total_alerts_24h",
+    "unacknowledged_alerts",
+    "unack_ratio",
+    "fatigue_pressure",
+    "has_ack_history",
+    "log_last_ack_mins",
+    "adherence_rate_7d",
+    "adherence_delta",
+    "missed_doses_today",
+    "hour_sin",
+    "hour_cos",
+    "is_quiet_hours",
+    "is_weekend",
+    "caregiver_acted_rate_30d"
+  ],
+  "cost_matrix": {
+    "SEND": {
+      "SEND": 0.0,
+      "GROUP": 1.8,
+      "DEFER": 5.0
+    },
+    "GROUP": {
+      "SEND": 1.0,
+      "GROUP": 0.0,
+      "DEFER": 1.2
+    },
+    "DEFER": {
+      "SEND": 1.6,
+      "GROUP": 0.95,
+      "DEFER": 0.0
+    }
+  },
+  "low_confidence_threshold": 0.6,
   "dataset": {
-    "total_samples": 3600,
-    "train_samples": 1980,
-    "test_samples": 240,
-    "split_strategy": "strict caregiver-grouped + temporal holdout (caregivers 0-44 & days 0-21 train; caregivers 45-59 & days 22-29 test)",
+    "total_samples": 5600,
+    "train_samples": 3120,
+    "test_samples": 360,
+    "split_strategy": "strict caregiver-grouped + temporal holdout (caregivers 0-59 & days 0-25 train; unseen caregivers 60-79 & future days 26-34 test)",
+    "cv_strategy": "5-fold GroupKFold grouped by caregiver_id",
     "class_distribution": {
-      "SEND": 1648,
-      "GROUP": 1270,
-      "DEFER": 682
+      "SEND": 2641,
+      "GROUP": 2104,
+      "DEFER": 855
     }
   },
   "test_metrics": {
-    "accuracy": 0.9833,
-    "macro_precision": 0.9853,
-    "macro_recall": 0.9877,
-    "macro_f1": 0.9865,
-    "macro_pr_auc": 0.9957,
+    "accuracy": 0.85,
+    "argmax_accuracy": 0.85,
+    "macro_precision": 0.8595,
+    "macro_recall": 0.797,
+    "macro_f1": 0.8191,
+    "argmax_macro_f1": 0.8231,
+    "macro_pr_auc": 0.91,
     "pr_auc_per_class": {
-      "DEFER": 1.0,
-      "GROUP": 0.989,
-      "SEND": 0.9981
+      "DEFER": 0.8585,
+      "GROUP": 0.9008,
+      "SEND": 0.9707
     },
+    "send_recall": 0.9317,
+    "send_to_defer_rate": 0.0,
+    "brier_score": 0.2232,
+    "ece": 0.0514,
     "confusion_matrix_labels": [
       "SEND",
       "GROUP",
@@ -31,65 +80,158 @@
     ],
     "confusion_matrix": [
       [
-        119,
-        3,
+        150,
+        11,
         0
       ],
       [
-        1,
-        81,
-        0
+        18,
+        123,
+        4
       ],
       [
-        0,
-        0,
-        36
+        4,
+        17,
+        33
       ]
     ]
   },
+  "inference_latency": {
+    "mean_ms": 6.075,
+    "p95_ms": 7.43,
+    "max_ms": 14.49
+  },
+  "model_tournament": [
+    {
+      "algorithm": "HistGradientBoosting",
+      "composite_score": 0.8423,
+      "cv5_macro_f1_mean": 0.8212,
+      "cv5_brier_mean": 0.1921,
+      "cv5_send_recall_mean": 0.9529,
+      "holdout_accuracy": 0.85,
+      "holdout_macro_f1": 0.8191,
+      "holdout_macro_pr_auc": 0.91,
+      "holdout_send_recall": 0.9317,
+      "holdout_send_to_defer_rate": 0.0,
+      "holdout_brier_score": 0.2232,
+      "holdout_ece": 0.0514,
+      "inference_latency": {
+        "mean_ms": 6.075,
+        "p95_ms": 7.43,
+        "max_ms": 14.49
+      }
+    },
+    {
+      "algorithm": "RandomForest",
+      "composite_score": 0.8406,
+      "cv5_macro_f1_mean": 0.8375,
+      "cv5_brier_mean": 0.1817,
+      "cv5_send_recall_mean": 0.9394,
+      "holdout_accuracy": 0.8583,
+      "holdout_macro_f1": 0.8265,
+      "holdout_macro_pr_auc": 0.9142,
+      "holdout_send_recall": 0.9006,
+      "holdout_send_to_defer_rate": 0.0,
+      "holdout_brier_score": 0.2062,
+      "holdout_ece": 0.0409,
+      "inference_latency": {
+        "mean_ms": 3.715,
+        "p95_ms": 4.959,
+        "max_ms": 5.504
+      }
+    },
+    {
+      "algorithm": "ExtraTrees",
+      "composite_score": 0.8216,
+      "cv5_macro_f1_mean": 0.8273,
+      "cv5_brier_mean": 0.2145,
+      "cv5_send_recall_mean": 0.9352,
+      "holdout_accuracy": 0.8222,
+      "holdout_macro_f1": 0.7857,
+      "holdout_macro_pr_auc": 0.8961,
+      "holdout_send_recall": 0.9317,
+      "holdout_send_to_defer_rate": 0.0062,
+      "holdout_brier_score": 0.2311,
+      "holdout_ece": 0.0353,
+      "inference_latency": {
+        "mean_ms": 4.618,
+        "p95_ms": 7.27,
+        "max_ms": 13.096
+      }
+    },
+    {
+      "algorithm": "LogisticRegression",
+      "composite_score": 0.7247,
+      "cv5_macro_f1_mean": 0.6886,
+      "cv5_brier_mean": 0.3552,
+      "cv5_send_recall_mean": 0.9296,
+      "holdout_accuracy": 0.6917,
+      "holdout_macro_f1": 0.6725,
+      "holdout_macro_pr_auc": 0.7789,
+      "holdout_send_recall": 0.913,
+      "holdout_send_to_defer_rate": 0.0062,
+      "holdout_brier_score": 0.3925,
+      "holdout_ece": 0.0864,
+      "inference_latency": {
+        "mean_ms": 0.491,
+        "p95_ms": 0.517,
+        "max_ms": 1.036
+      }
+    }
+  ],
   "feature_importances": {
-    "severity_is_medium": 0.2801,
-    "missed_doses_today": 0.2321,
-    "adherence_rate_7d": 0.2098,
-    "total_alerts_24h": 0.0851,
-    "unacknowledged_alerts": 0.0732,
-    "hour_of_day": 0.0304,
-    "unack_ratio": 0.0268,
-    "is_quiet_hours": 0.0248,
-    "last_ack_mins": 0.0226,
-    "trigger_code": 0.0152
+    "missed_doses_today": 0.2006,
+    "severity_is_medium": 0.1634,
+    "fatigue_pressure": 0.0968,
+    "adherence_rate_7d": 0.0869,
+    "is_quiet_hours": 0.0526,
+    "trigger_refill_needed": 0.0373,
+    "trigger_checkin_missed": 0.0363,
+    "caregiver_acted_rate_30d": 0.031,
+    "adherence_delta": 0.0295,
+    "unack_ratio": 0.0147,
+    "total_alerts_24h": 0.0139,
+    "log_last_ack_mins": 0.0083,
+    "unacknowledged_alerts": 0.0064,
+    "trigger_missed_medication": 0.0058,
+    "trigger_wellness_symptom": 0.0024,
+    "has_ack_history": 0.0,
+    "trigger_high_risk_combination": 0.0,
+    "is_weekend": 0.0,
+    "hour_sin": 0.0,
+    "hour_cos": 0.0
   },
   "classification_report": {
     "SEND": {
-      "precision": 0.9916666666666667,
-      "recall": 0.9754098360655737,
-      "f1-score": 0.9834710743801653,
-      "support": 122.0
+      "precision": 0.872093023255814,
+      "recall": 0.9316770186335404,
+      "f1-score": 0.9009009009009009,
+      "support": 161.0
     },
     "GROUP": {
-      "precision": 0.9642857142857143,
-      "recall": 0.9878048780487805,
-      "f1-score": 0.9759036144578314,
-      "support": 82.0
+      "precision": 0.8145695364238411,
+      "recall": 0.8482758620689655,
+      "f1-score": 0.831081081081081,
+      "support": 145.0
     },
     "DEFER": {
-      "precision": 1.0,
-      "recall": 1.0,
-      "f1-score": 1.0,
-      "support": 36.0
+      "precision": 0.8918918918918919,
+      "recall": 0.6111111111111112,
+      "f1-score": 0.7252747252747253,
+      "support": 54.0
     },
-    "accuracy": 0.9833333333333333,
+    "accuracy": 0.85,
     "macro avg": {
-      "precision": 0.9853174603174604,
-      "recall": 0.987738238038118,
-      "f1-score": 0.9864582296126656,
-      "support": 240.0
+      "precision": 0.859518150523849,
+      "recall": 0.797021330604539,
+      "f1-score": 0.8190855690855691,
+      "support": 360.0
     },
     "weighted avg": {
-      "precision": 0.983561507936508,
-      "recall": 0.9833333333333333,
-      "f1-score": 0.9833648644163431,
-      "support": 240.0
+      "precision": 0.8518936713550144,
+      "recall": 0.85,
+      "f1-score": 0.8464351026851026,
+      "support": 360.0
     }
   }
 }

@@ -743,12 +743,61 @@ export const useUpdateNotificationPreferences = () => {
   });
 };
 
+export interface MlMetricsResponse {
+  status: 'online' | 'offline' | 'ml_service_not_configured';
+  eligibleFeedbackCount: number;
+  error?: string;
+  ml: {
+    model_loaded: boolean;
+    model_version: string;
+    algorithm?: string;
+    feature_count?: number;
+    trained_at?: string | null;
+    live_metrics?: {
+      accuracy?: number;
+      macro_f1?: number;
+      send_recall?: number;
+      send_to_defer_rate?: number;
+      brier_score?: number;
+      ece?: number;
+      feedback_samples_used?: number;
+    } | null;
+    live_telemetry?: {
+      requests_total: number;
+      strategy_counts: { SEND: number; GROUP: number; DEFER: number };
+      strategy_shares: { SEND: number; GROUP: number; DEFER: number };
+      clinical_guardrail_overrides: number;
+      low_confidence_fallbacks: number;
+      latency_ms: { p50: number; p95: number; window_size: number };
+    } | null;
+    training_evaluation?: {
+      test_metrics?: {
+        macro_f1?: number;
+        send_recall?: number;
+        send_to_defer_rate?: number;
+        brier_score?: number;
+        ece?: number;
+      };
+      inference_latency?: { p95_ms?: number };
+    } | null;
+  } | null;
+}
+
+export const useMlMetrics = (enabled = true) =>
+  useQuery<MlMetricsResponse>({
+    queryKey: ['ml-metrics'],
+    queryFn: () => api.get('/caregiver/ml/metrics').then(r => r.data),
+    enabled,
+    staleTime: 30_000,
+  });
+
 export const useRetrainMl = () => {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => api.post('/caregiver/ml/retrain').then(r => r.data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['audit-logs'] });
+      qc.invalidateQueries({ queryKey: ['ml-metrics'] });
     },
   });
 };
