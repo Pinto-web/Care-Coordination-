@@ -1,0 +1,14 @@
+{
+  "preset": "ts-jest",
+  "testEnvironment": "node",
+  "roots": ["<rootDir>/src"],
+  "testMatch": ["**/*.test.ts", "**/*.spec.ts"],
+  "moduleNameMapper": { "^@medcare/care-engine$": "<rootDir>/../packages/care-engine/src/index.ts" },
+  "moduleFileExtensions": ["ts", "js", "json"],
+  "collectCoverageFrom": ["src/**/*.ts", "!src/**/*.d.ts"],
+  "coverageDirectory": "coverage",
+  "transform": {
+    "^.+\\.tsx?$": ["ts-jest", { "tsconfig": "tsconfig.json" }]
+  },
+  "testTimeout": 30000
+}

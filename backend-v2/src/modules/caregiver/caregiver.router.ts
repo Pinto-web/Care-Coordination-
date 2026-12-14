@@ -1,0 +1,334 @@
+import { Router, Request, Response, NextFunction } from 'express';
+import { getDb } from '../../db';
+import {
+  caregiverAlerts, alertFeedback, users, adherenceLogs,
+  wellnessCheckins, riskAssessments, clinicalEvents,
+} from '../../db/schema';
+import { eq, and, desc } from 'drizzle-orm';
+import { careCircleService } from '../care-circle/care-circle.service';
+import { recordClinicalEvent } from '../coordinator/coordinator.service';
+import { authenticate, authorize } from '../../middleware/auth';
+import { validate } from '../../middleware/validate';
+import { validateUuidParam } from '../../middleware/validateUuid';
+import { getLocalClock } from '../../shared/timezone';
+import { env } from '../../config/env';
+import { recordAuditLog } from '../../shared/audit';
+import { acknowledgeAlertSchema, resolveAlertSchema, alertFeedbackSchema } from '../../shared/schemas/wellness.schema';
+
+const router = Router();
+
+type FeedbackLabel = 'acted' | 'not_acted' | 'not_relevant';
+
+async function upsertAlertFeedback(
+  alert: typeof caregiverAlerts.$inferSelect,
+  actor: { userId: string; role: string },
+  label: FeedbackLabel,
+  note?: string,
+) {
+  const db = getDb();
+  const refEnd = alert.resolvedAt ?? alert.acknowledgedAt ?? new Date();
+  const responseTimeMins = Math.max(0, Math.round((refEnd.getTime() - alert.createdAt.getTime()) / 60_000));
+
+  const [feedback] = await db
+    .insert(alertFeedback)
+    .values({
+      alertId: alert.id,
+      patientUsername: alert.patientUsername,
+      caregiverId: actor.userId,
+      label,
+      note: note?.trim() || null,
+      alertSeverity: alert.severity,
+      alertStrategy: alert.alertStrategy ?? 'SEND',
+      triggerType: alert.triggerType,
+      responseTimeMins,
+      mlContextJson: alert.mlContextJson ?? null,
+    })
+    .onConflictDoUpdate({
+      target: alertFeedback.alertId,
+      set: {
+        caregiverId: actor.userId,
+        label,
+        note: note?.trim() || null,
+        responseTimeMins,
+        mlContextJson: alert.mlContextJson ?? null,
+      },
+    })
+    .returning();
+
+  await db
+    .update(caregiverAlerts)
+    .set({ feedbackLabel: label })
+    .where(eq(caregiverAlerts.id, alert.id));
+
+  await recordClinicalEvent(
+    alert.patientUsername,
+    'ALERT_FEEDBACK_RECORDED',
+    { role: actor.role, id: actor.userId },
+    { alertId: alert.id, label, responseTimeMins },
+  );
+
+  return feedback;
+}
+
+// GET /api/v1/caregiver/alerts?patientUsername=john
+router.get('/alerts', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { patientUsername } = req.query as { patientUsername?: string };
+    if (!patientUsername?.trim()) { res.json([]); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, patientUsername);
+    const db = getDb();
+    const alerts = await db
+      .select()
+      .from(caregiverAlerts)
+      .where(eq(caregiverAlerts.patientUsername, patientUsername.trim().toLowerCase()))
+      .orderBy(desc(caregiverAlerts.createdAt));
+    res.json(alerts);
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/caregiver/alerts/:id/acknowledge
+router.post('/alerts/:id/acknowledge', authenticate, authorize('caregiver', 'doctor', 'hospital_admin'), validateUuidParam(), validate(acknowledgeAlertSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const [target] = await db.select().from(caregiverAlerts).where(eq(caregiverAlerts.id, req.params['id'] as string)).limit(1);
+    if (!target) { res.status(404).json({ error: 'Alert not found.' }); return; }
+    if (target.triggerType === 'SOS') { res.status(400).json({ error: 'Use /api/v1/sos/:id/acknowledge for SOS alerts.' }); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, target.patientUsername);
+    const [alert] = await db
+      .update(caregiverAlerts)
+      .set({
+        acknowledged: true,
+        acknowledgedAt: target.acknowledgedAt ?? new Date(),
+        caregiverAction: req.body.action ?? 'Acknowledged & Contacted Resident',
+      })
+      .where(eq(caregiverAlerts.id, target.id))
+      .returning();
+    await recordClinicalEvent(target.patientUsername, 'ALERT_ACKNOWLEDGED', { role: req.user!.role, id: req.user!.userId }, { alertId: target.id });
+    res.json({ success: true, alert });
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/caregiver/alerts/:id/resolve
+router.post('/alerts/:id/resolve', authenticate, authorize('caregiver', 'doctor', 'hospital_admin'), validateUuidParam(), validate(resolveAlertSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const [target] = await db.select().from(caregiverAlerts).where(eq(caregiverAlerts.id, req.params['id'] as string)).limit(1);
+    if (!target) { res.status(404).json({ error: 'Alert not found.' }); return; }
+    if (target.triggerType === 'SOS') { res.status(400).json({ error: 'Use /api/v1/sos/:id/resolve for SOS alerts.' }); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, target.patientUsername);
+    const note = (req.body.note as string | undefined)?.trim();
+    const feedbackLabel = req.body.feedbackLabel as FeedbackLabel | undefined;
+
+    const [alert] = await db
+      .update(caregiverAlerts)
+      .set({
+        acknowledged: true,
+        acknowledgedAt: target.acknowledgedAt ?? new Date(),
+        resolvedAt: new Date(),
+        resolvedBy: `${req.user!.role}:${req.user!.email}`,
+        caregiverAction: note || target.caregiverAction || 'Resolved by caregiver',
+        ...(feedbackLabel ? { feedbackLabel } : {}),
+      })
+      .where(eq(caregiverAlerts.id, target.id))
+      .returning();
+
+    await recordClinicalEvent(target.patientUsername, 'ALERT_RESOLVED', { role: req.user!.role, id: req.user!.userId }, { alertId: target.id, note });
+
+    let feedback = null;
+    if (feedbackLabel && alert) {
+      feedback = await upsertAlertFeedback(alert, { userId: req.user!.userId, role: req.user!.role }, feedbackLabel, note);
+    }
+
+    res.json({ success: true, alert, feedback });
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/caregiver/alerts/:id/feedback — record/update ML training label for a resolved alert
+router.post('/alerts/:id/feedback', authenticate, authorize('caregiver', 'doctor', 'hospital_admin'), validateUuidParam(), validate(alertFeedbackSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const [target] = await db.select().from(caregiverAlerts).where(eq(caregiverAlerts.id, req.params['id'] as string)).limit(1);
+    if (!target) { res.status(404).json({ error: 'Alert not found.' }); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, target.patientUsername);
+    if (!target.resolvedAt) {
+      res.status(400).json({ error: 'Resolve the alert before recording caregiver feedback.' });
+      return;
+    }
+
+    const label = req.body.label as FeedbackLabel;
+    const note = req.body.note as string | undefined;
+    const feedback = await upsertAlertFeedback(target, { userId: req.user!.userId, role: req.user!.role }, label, note);
+    res.json({ success: true, feedback });
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/caregiver/feedback-labels — export ML training labels for retraining
+router.get('/feedback-labels', authenticate, authorize('doctor', 'hospital_admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const { patientUsername } = req.query as { patientUsername?: string };
+    if (patientUsername?.trim()) {
+      await careCircleService.assertCanAccessPatient(req.user!, patientUsername);
+    } else if (req.user!.role !== 'hospital_admin') {
+      res.status(403).json({ error: 'Specify a patientUsername you have access to, or use a hospital_admin account for global export.' });
+      return;
+    }
+
+    const rows = patientUsername?.trim()
+      ? await db
+          .select()
+          .from(alertFeedback)
+          .where(eq(alertFeedback.patientUsername, patientUsername.trim().toLowerCase()))
+          .orderBy(desc(alertFeedback.createdAt))
+      : await db.select().from(alertFeedback).orderBy(desc(alertFeedback.createdAt)).limit(500);
+
+    const counts = {
+      acted: rows.filter((r) => r.label === 'acted').length,
+      not_acted: rows.filter((r) => r.label === 'not_acted').length,
+      not_relevant: rows.filter((r) => r.label === 'not_relevant').length,
+    };
+    res.json({ total: rows.length, counts, labels: rows });
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/caregiver/ml/retrain — Admin-triggered closed-loop ML retraining from real caregiver feedback
+router.post('/ml/retrain', authenticate, authorize('hospital_admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const feedbackRows = await db
+      .select()
+      .from(alertFeedback)
+      .orderBy(desc(alertFeedback.createdAt))
+      .limit(1000);
+
+    // Only LOW/MEDIUM feedback is sent to ML (HIGH/CRITICAL never pass through ML)
+    const eligible = feedbackRows.filter((r) => r.alertSeverity === 'LOW' || r.alertSeverity === 'MEDIUM');
+
+    if (!env.ML_SERVICE_URL) {
+      await recordAuditLog({ action: 'ML_MODEL_RETRAIN_SKIPPED', resourceType: 'ml_model', req });
+      res.json({
+        success: true,
+        status: 'ml_service_not_configured',
+        feedbackCount: eligible.length,
+        message: 'ML_SERVICE_URL is not configured; feedback labels remain stored for the next retraining cycle.',
+      });
+      return;
+    }
+
+    const payload = {
+      feedback_samples: eligible.map((r) => {
+        let ctx: Record<string, unknown> = {};
+        if (r.mlContextJson) {
+          try {
+            ctx = JSON.parse(r.mlContextJson) as Record<string, unknown>;
+          } catch {
+            ctx = {};
+          }
+        }
+        return {
+          alertSeverity: r.alertSeverity,
+          triggerType: r.triggerType,
+          label: r.label,
+          responseTimeMins: r.responseTimeMins ?? null,
+          ...(typeof ctx.totalAlertsLast24h === 'number' ? { totalAlertsLast24h: ctx.totalAlertsLast24h } : {}),
+          ...(typeof ctx.unacknowledgedAlerts === 'number' ? { unacknowledgedAlerts: ctx.unacknowledgedAlerts } : {}),
+          ...(typeof ctx.lastAcknowledgedMinsAgo === 'number' ? { lastAcknowledgedMinsAgo: ctx.lastAcknowledgedMinsAgo } : {}),
+          ...(typeof ctx.adherenceRate7Day === 'number' ? { adherenceRate7Day: ctx.adherenceRate7Day } : {}),
+          ...(typeof ctx.missedDosesToday === 'number' ? { missedDosesToday: ctx.missedDosesToday } : {}),
+          ...(typeof ctx.hourOfDay === 'number' ? { hourOfDay: ctx.hourOfDay } : {}),
+        };
+      }),
+    };
+
+    try {
+      const mlRes = await fetch(`${env.ML_SERVICE_URL}/v1/retrain`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(env.ML_API_KEY ? { 'X-ML-Api-Key': env.ML_API_KEY } : {}),
+        },
+        signal: AbortSignal.timeout(Math.max(env.ML_SERVICE_TIMEOUT_MS, 60_000)),
+        body: JSON.stringify(payload),
+      });
+      const rawText = await mlRes.text();
+      let mlJson: unknown = null;
+      try {
+        mlJson = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        mlJson = { raw: rawText.slice(0, 400) };
+      }
+      if (!mlRes.ok) {
+        res.status(502).json({ error: `ML retraining failed (HTTP ${mlRes.status})`, detail: mlJson });
+        return;
+      }
+      await recordAuditLog({ action: 'ML_MODEL_RETRAINED', resourceType: 'ml_model', req });
+      res.json({ success: true, status: 'retrained', feedbackCount: eligible.length, ml: mlJson });
+    } catch (fetchErr) {
+      res.status(503).json({
+        error: 'ML service unreachable for retraining.',
+        feedbackCount: eligible.length,
+        detail: (fetchErr as Error).message,
+      });
+    }
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/caregiver/patients/:patientUsername/detail — open care situation + timeline + alert history (Phase 6B)
+router.get('/patients/:patientUsername/detail', authenticate, authorize('caregiver', 'doctor', 'hospital_admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const target = decodeURIComponent(req.params['patientUsername'] as string).trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const [patient] = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        patientUsername: users.patientUsername,
+        phone: users.phone,
+        assignedDoctorName: users.assignedDoctorName,
+        timezone: users.timezone,
+        age: users.age,
+        weightKg: users.weightKg,
+        egfr: users.egfr,
+      })
+      .from(users)
+      .where(and(eq(users.role, 'patient'), eq(users.patientUsername, target)))
+      .limit(1);
+
+    if (!patient) { res.status(404).json({ error: `Patient "${target}" not found.` }); return; }
+
+    const { dateStr: today } = getLocalClock(new Date(), patient.timezone);
+
+    const [todayLogs, todayCheckinRows, riskRows, alerts, timeline] = await Promise.all([
+      db.select().from(adherenceLogs).where(and(eq(adherenceLogs.patientUsername, target), eq(adherenceLogs.date, today))),
+      db.select().from(wellnessCheckins).where(and(eq(wellnessCheckins.patientUsername, target), eq(wellnessCheckins.date, today))).limit(1),
+      db.select().from(riskAssessments).where(eq(riskAssessments.patientUsername, target)).orderBy(desc(riskAssessments.evaluatedAt)).limit(1),
+      db.select().from(caregiverAlerts).where(eq(caregiverAlerts.patientUsername, target)).orderBy(desc(caregiverAlerts.createdAt)).limit(30),
+      db.select().from(clinicalEvents).where(eq(clinicalEvents.patientUsername, target)).orderBy(desc(clinicalEvents.createdAt)).limit(40),
+    ]);
+
+    const activeSos = alerts.find((a) => a.triggerType === 'SOS' && !a.resolvedAt) ?? null;
+    const openConcern = alerts.find((a) => a.triggerType !== 'SOS' && !a.resolvedAt) ?? null;
+
+    res.json({
+      patient,
+      openSituation: {
+        activeSos,
+        openConcern,
+        riskAssessment: riskRows[0] ?? null,
+      },
+      today: {
+        date: today,
+        taken: todayLogs.filter((l) => l.status === 'taken').length,
+        missed: todayLogs.filter((l) => l.status === 'missed').length,
+        pending: todayLogs.filter((l) => l.status === 'pending').length,
+        checkin: todayCheckinRows[0] ?? null,
+      },
+      alerts,
+      timeline,
+    });
+  } catch (err) { next(err); }
+});
+
+export default router;

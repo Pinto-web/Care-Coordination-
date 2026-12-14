@@ -1,0 +1,89 @@
+services:
+  # ─── PostgreSQL 15 ───────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: medcare_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: medcare_db
+      POSTGRES_USER: medcare
+      POSTGRES_PASSWORD: medcare_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medcare -d medcare_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── MedCare API v2 ──────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: backend-v2/Dockerfile
+    container_name: medcare_backend_v2
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 5001
+      DATABASE_URL: postgresql://medcare:medcare_dev_password@postgres:5432/medcare_db
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8081,http://localhost:19006}
+      ML_SERVICE_URL: ${ML_SERVICE_URL:-http://ml-service:8000}
+      ML_API_KEY: ${ML_API_KEY:-}
+      ML_SERVICE_TIMEOUT_MS: ${ML_SERVICE_TIMEOUT_MS:-5000}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+      SCHEDULER_TICK_SECONDS: ${SCHEDULER_TICK_SECONDS:-60}
+      DOSE_GRACE_MINUTES: ${DOSE_GRACE_MINUTES:-60}
+      SOS_RENOTIFY_SECONDS: ${SOS_RENOTIFY_SECONDS:-60}
+      SOS_MAX_RENOTIFY: ${SOS_MAX_RENOTIFY:-30}
+      EXPO_PUSH_ENABLED: ${EXPO_PUSH_ENABLED:-true}
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
+      DATABASE_SSL: ${DATABASE_SSL:-disable}
+      DIGEST_WINDOW_MINUTES: ${DIGEST_WINDOW_MINUTES:-30}
+      DIGEST_MAX_DEFER_MINUTES: ${DIGEST_MAX_DEFER_MINUTES:-120}
+      ADMIN_SIGNUP_CODE: ${ADMIN_SIGNUP_CODE:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5001/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─── ML Alert Prioritization Service (optional) ───────────────────────────────
+  ml-service:
+    build:
+      context: ./ml-service
+      dockerfile: Dockerfile
+    container_name: medcare_ml_service
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      PORT: 8000
+      ML_API_KEY: ${ML_API_KEY:-}
+      MODEL_DIR: /data/ml
+    volumes:
+      - ml_models:/data/ml
+    profiles:
+      - ml
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  postgres_data:
+    name: medcare_postgres_data
+  ml_models:
+    name: medcare_ml_models

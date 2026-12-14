@@ -1,0 +1,81 @@
+# Render Blueprint — 100% Free, Zero-Credit-Card Deployment
+# Pairs two Render Free Web Services (medcare-api + medcare-ml) with an external
+# permanent free PostgreSQL database from Neon (https://neon.tech) or Supabase.
+# Docs: https://render.com/docs/blueprint-spec
+
+services:
+  - type: web
+    name: medcare-ml
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./ml-service/Dockerfile
+    dockerContext: ./ml-service
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8000"
+      # Shared secret protecting /v1/prioritize and /v1/retrain on the public free web service
+      - key: ML_API_KEY
+        generateValue: true
+
+  - type: web
+    name: medcare-api
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./backend-v2/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "5001"
+      # Paste your permanent free Neon (neon.tech) or Supabase PostgreSQL URI here
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: require
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: JWT_ACCESS_EXPIRES_IN
+        value: 15m
+      - key: JWT_REFRESH_EXPIRES_IN
+        value: 7d
+      - key: CORS_ORIGIN
+        sync: false
+      - key: ML_SERVICE_URL
+        fromService:
+          type: web
+          name: medcare-ml
+          property: host
+      - key: ML_API_KEY
+        fromService:
+          type: web
+          name: medcare-ml
+          envVarKey: ML_API_KEY
+      - key: ML_SERVICE_TIMEOUT_MS
+        value: "15000"
+      - key: SCHEDULER_ENABLED
+        value: "true"
+      - key: SCHEDULER_TICK_SECONDS
+        value: "60"
+      - key: DOSE_GRACE_MINUTES
+        value: "60"
+      - key: SOS_RENOTIFY_SECONDS
+        value: "60"
+      - key: SOS_MAX_RENOTIFY
+        value: "30"
+      - key: DIGEST_WINDOW_MINUTES
+        value: "30"
+      - key: DIGEST_MAX_DEFER_MINUTES
+        value: "120"
+      - key: EXPO_PUSH_ENABLED
+        value: "true"
+      - key: EXPO_ACCESS_TOKEN
+        sync: false
+      - key: ADMIN_SIGNUP_CODE
+        sync: false

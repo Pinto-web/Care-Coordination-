@@ -1,0 +1,50 @@
+# Node / npm
+node_modules/
+npm-debug.log*
+
+# Build output
+dist/
+build/
+.expo/
+
+# Environment variables & cloud credentials — NEVER commit secrets
+.env
+.env.*
+!.env.example
+!apps/mobile/.env.example
+google-services.json
+GoogleService-Info.plist
+*firebase-adminsdk*.json
+
+# TypeScript
+*.tsbuildinfo
+
+# OS
+.DS_Store
+
+# PostgreSQL data (Docker)
+postgres_data/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+
+# Coverage
+coverage/
+
+# Local academic reports, slides, literature & scratch diagrams (kept locally, excluded from code repo)
+report/
+ppt/
+literature/
+/*.pdf
+/*.pptx
+.~lock.*
+/architecture_*.png
+/architecture_*.svg
+
+# Local agent / editor settings
+apps/mobile/.claude/
+

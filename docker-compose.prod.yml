@@ -1,0 +1,126 @@
+# Production Docker Compose for VPS / Self-Hosted Cloud Deployment
+# Usage:
+#   1. Copy .env.example to .env and fill strong production secrets
+#   2. docker compose -f docker-compose.prod.yml up -d --build
+#   3. Optional automatic HTTPS via Caddy:
+#      DOMAIN=api.yourdomain.com docker compose -f docker-compose.prod.yml --profile https up -d --build
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: medcare_postgres_prod
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-medcare_db}
+      POSTGRES_USER: ${POSTGRES_USER:-medcare}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+    networks:
+      - medcare_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-medcare} -d ${POSTGRES_DB:-medcare_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ml-service:
+    build:
+      context: ./ml-service
+      dockerfile: Dockerfile
+    container_name: medcare_ml_prod
+    restart: unless-stopped
+    environment:
+      PORT: 8000
+      ML_API_KEY: ${ML_API_KEY:-}
+      MODEL_DIR: /data/ml
+    volumes:
+      - ml_prod_models:/data/ml
+    networks:
+      - medcare_internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend-v2/Dockerfile
+    container_name: medcare_backend_prod
+    restart: unless-stopped
+    ports:
+      - "${API_BIND_HOST:-127.0.0.1}:5001:5001"
+    environment:
+      NODE_ENV: production
+      PORT: 5001
+      DATABASE_URL: ${PROD_DATABASE_URL:-postgresql://${POSTGRES_USER:-medcare}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-medcare_db}}
+      DATABASE_SSL: ${DATABASE_SSL:-disable}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set JWT_ACCESS_SECRET (32+ chars) in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET (32+ chars) in .env}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN in .env}
+      ML_SERVICE_URL: http://ml-service:8000
+      ML_API_KEY: ${ML_API_KEY:-}
+      ML_SERVICE_TIMEOUT_MS: ${ML_SERVICE_TIMEOUT_MS:-5000}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+      SCHEDULER_TICK_SECONDS: ${SCHEDULER_TICK_SECONDS:-60}
+      DOSE_GRACE_MINUTES: ${DOSE_GRACE_MINUTES:-60}
+      SOS_RENOTIFY_SECONDS: ${SOS_RENOTIFY_SECONDS:-60}
+      SOS_MAX_RENOTIFY: ${SOS_MAX_RENOTIFY:-30}
+      DIGEST_WINDOW_MINUTES: ${DIGEST_WINDOW_MINUTES:-30}
+      DIGEST_MAX_DEFER_MINUTES: ${DIGEST_MAX_DEFER_MINUTES:-120}
+      EXPO_PUSH_ENABLED: ${EXPO_PUSH_ENABLED:-true}
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
+      ADMIN_SIGNUP_CODE: ${ADMIN_SIGNUP_CODE:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ml-service:
+        condition: service_healthy
+    networks:
+      - medcare_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Automatic HTTPS reverse proxy (enabled with --profile https)
+  caddy:
+    image: caddy:2-alpine
+    container_name: medcare_caddy
+    restart: unless-stopped
+    profiles:
+      - https
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # Set DOMAIN=api.yourdomain.com in .env when running with --profile https
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - medcare_internal
+
+networks:
+  medcare_internal:
+    driver: bridge
+
+volumes:
+  postgres_prod_data:
+    name: medcare_postgres_prod_data
+  ml_prod_models:
+    name: medcare_ml_prod_models
+  caddy_data:
+    name: medcare_caddy_data
+  caddy_config:
+    name: medcare_caddy_config

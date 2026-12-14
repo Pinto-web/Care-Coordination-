@@ -1,0 +1,34 @@
+{
+  "simulation": {
+    "patients": 30,
+    "days": 30,
+    "patient_days": 900,
+    "model_version": "v2-rf-sklearn"
+  },
+  "notification_volume": {
+    "naive_per_event_pushes": 1153,
+    "rules_consolidated_pushes": 704,
+    "proposed_rf_immediate_pushes": 363,
+    "proposed_rf_digest_batches": 98,
+    "proposed_rf_total_pushes": 461,
+    "reduction_vs_naive_pct": 60.02,
+    "reduction_vs_rules_only_pct": 34.52
+  },
+  "low_medium_routing": {
+    "total": 639,
+    "SEND": 298,
+    "GROUP": 281,
+    "DEFER": 60
+  },
+  "safety_invariants": {
+    "high_critical_sos_total": 65,
+    "high_critical_sos_sent_immediately": 65,
+    "safety_immediate_delivery_pct": 100.0,
+    "suppressed_critical_alerts": 0
+  },
+  "inference_latency_ms": {
+    "mean": 17.51,
+    "p95": 25.1,
+    "max": 59.13
+  }
+}

@@ -1,0 +1,9 @@
+{$DOMAIN} {
+  encode zstd gzip
+
+  reverse_proxy backend:5001 {
+    health_uri /health
+    health_interval 30s
+    header_up X-Forwarded-Proto {scheme}
+  }
+}
