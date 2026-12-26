@@ -2,7 +2,7 @@ import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 import { Platform, Vibration } from 'react-native';
 import axios from 'axios';
-import * as SecureStore from 'expo-secure-store';
+import { getStorageItem } from '../utils/storage';
 import api from '../api/client';
 
 let lastRegisteredToken: string | null = null;
@@ -13,6 +13,7 @@ let lastRegisteredToken: string | null = null;
  * for the local medication reminders (these work offline).
  */
 export async function setupNotifications() {
+  if (Platform.OS === 'web') return;
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
       shouldShowBanner: true,
@@ -59,6 +60,7 @@ export async function setupNotifications() {
  * SDK 53+, which no longer supports remote push — a development build is required there).
  */
 export async function registerForPush(): Promise<string | null> {
+  if (Platform.OS === 'web') return null;
   try {
     const existing = await Notifications.getPermissionsAsync();
     let status = existing.status;
@@ -82,9 +84,10 @@ export async function registerForPush(): Promise<string | null> {
 export async function unregisterPushToken(): Promise<void> {
   const token = lastRegisteredToken;
   lastRegisteredToken = null;
+  if (Platform.OS === 'web') return;
   try {
     // Use raw axios with current access token so an already-expired token never re-enters api's 401 interceptor.
-    const accessToken = await SecureStore.getItemAsync('access_token');
+    const accessToken = await getStorageItem('access_token');
     if (!accessToken) return;
     const baseURL = api.defaults.baseURL ?? '';
     await axios.delete(`${baseURL}/notifications/token`, {
@@ -97,6 +100,7 @@ export async function unregisterPushToken(): Promise<void> {
 
 /** Cancel all local daily medication reminders on logout. */
 export async function clearDoseReminders(): Promise<void> {
+  if (Platform.OS === 'web') return;
   try {
     const scheduled = await Notifications.getAllScheduledNotificationsAsync();
     await Promise.all(
@@ -129,6 +133,7 @@ interface ReminderMed {
 
 /** Replace all scheduled dose reminders with daily local notifications (no network needed). */
 export async function scheduleDoseReminders(meds: ReminderMed[]) {
+  if (Platform.OS === 'web') return 0;
   try {
     const perm = await Notifications.getPermissionsAsync();
     if (perm.status !== 'granted') return 0;
@@ -167,6 +172,7 @@ export async function scheduleDoseReminders(meds: ReminderMed[]) {
 
 /** Foreground fallback (used when remote push isn't available, e.g. Expo Go): alert + vibrate on a newly seen SOS. */
 export async function alertLocalSos(title: string, body: string) {
+  if (Platform.OS === 'web') return;
   Vibration.vibrate([0, 800, 400, 800, 400, 800]);
   try {
     await Notifications.scheduleNotificationAsync({

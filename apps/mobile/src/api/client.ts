@@ -1,8 +1,20 @@
 import axios from 'axios';
-import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
+import { deleteStorageItem, getStorageItem, setStorageItem } from '../utils/storage';
 
-// Fallback uses LAN IP so physical Android devices can reach the server.
-const BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'http://192.168.1.39:5001/api/v1';
+// On web (laptop browser), prefer localhost when EXPO_PUBLIC_API_URL is unset or points to a stale LAN IP.
+function resolveBaseUrl(): string {
+  const configured = process.env.EXPO_PUBLIC_API_URL?.trim();
+  if (Platform.OS === 'web') {
+    if (configured && /^https?:\/\/(localhost|127\.0\.0\.1|[^/]+\.[^0-9/])/i.test(configured)) {
+      return configured;
+    }
+    return 'http://localhost:5001/api/v1';
+  }
+  return configured || 'http://192.168.1.39:5001/api/v1';
+}
+
+const BASE_URL = resolveBaseUrl();
 
 let onUnauthorized: (() => void | Promise<void>) | null = null;
 let refreshPromise: Promise<string> | null = null;
@@ -20,13 +32,13 @@ export const api = axios.create({
 
 // ─── Request interceptor: inject access token ──────────────────────────────────
 api.interceptors.request.use(async (config) => {
-  const token = await SecureStore.getItemAsync('access_token');
+  const token = await getStorageItem('access_token');
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
 
 async function refreshAccessToken(): Promise<string> {
-  const refreshToken = await SecureStore.getItemAsync('refresh_token');
+  const refreshToken = await getStorageItem('refresh_token');
   if (!refreshToken) throw new Error('No refresh token');
 
   const res = await axios.post(`${BASE_URL}/auth/refresh`, { refreshToken });
@@ -35,8 +47,8 @@ async function refreshAccessToken(): Promise<string> {
     refreshToken: string;
   };
 
-  await SecureStore.setItemAsync('access_token', accessToken);
-  await SecureStore.setItemAsync('refresh_token', newRefreshToken);
+  await setStorageItem('access_token', accessToken);
+  await setStorageItem('refresh_token', newRefreshToken);
   return accessToken;
 }
 
@@ -80,9 +92,9 @@ api.interceptors.response.use(
           }
           await unauthorizedPromise;
         } else {
-          await SecureStore.deleteItemAsync('access_token');
-          await SecureStore.deleteItemAsync('refresh_token');
-          await SecureStore.deleteItemAsync('user');
+          await deleteStorageItem('access_token');
+          await deleteStorageItem('refresh_token');
+          await deleteStorageItem('user');
         }
       }
     }

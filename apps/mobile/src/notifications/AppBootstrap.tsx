@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { Platform } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as Notifications from 'expo-notifications';
 import { useAuthStore } from '../store/auth.store';
@@ -60,6 +61,7 @@ export default function AppBootstrap() {
   }, [isPatient, meds]);
 
   useEffect(() => {
+    if (Platform.OS === 'web') return;
     const sub = Notifications.addNotificationResponseReceivedListener((resp) => {
       const data = resp.notification.request.content.data as { type?: string } | undefined;
       if (data?.type === 'SOS' && user) {

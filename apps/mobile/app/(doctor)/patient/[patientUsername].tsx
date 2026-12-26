@@ -9,6 +9,8 @@ import { usePatientDossier, useAddClinicalNote, useFetchClinicalReport, useUpdat
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../../src/theme';
 import { RecordsSection } from '../../../src/components/RecordsSection';
 import { AllergiesSection } from '../../../src/components/AllergiesSection';
+import { VitalsTrendsCard } from '../../../src/components/VitalsTrendsCard';
+import { VisitSummaryButton } from '../../../src/components/VisitSummaryButton';
 import { CLINICAL_EVENT_LABELS } from '../../../src/utils/eventLabels';
 import { extractApiError } from '../../../src/utils/errors';
 
@@ -165,6 +167,10 @@ export default function DoctorPatientDossierScreen() {
           <StatBox label="30-Day Adh." value={`${adherence?.rate30Days ?? 100}%`} color={Colors.teal} />
           <StatBox label="Risk Score" value={String(risk?.riskScore ?? 12)} color={riskPalette.text} />
         </View>
+
+        {/* Printable / Shareable Visit Summary Sheet + Multi-Metric Vitals & Adherence Trends (Phase 20) */}
+        {username ? <VisitSummaryButton patientUsername={username} /> : null}
+        {username ? <VitalsTrendsCard patientUsername={username} /> : null}
 
         {/* 7-Day Trend Chart */}
         <Text style={styles.sectionTitle}>7-Day Adherence Trend</Text>

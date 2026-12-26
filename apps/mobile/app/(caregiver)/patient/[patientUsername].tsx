@@ -13,6 +13,9 @@ import {
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../../src/theme';
 import { RecordsSection } from '../../../src/components/RecordsSection';
 import { AllergiesSection } from '../../../src/components/AllergiesSection';
+import { MlExplainBadge } from '../../../src/components/MlExplainBadge';
+import { VitalsTrendsCard } from '../../../src/components/VitalsTrendsCard';
+import { VisitSummaryButton } from '../../../src/components/VisitSummaryButton';
 import { CLINICAL_EVENT_LABELS } from '../../../src/utils/eventLabels';
 
 const FEEDBACK_TEXT: Record<FeedbackLabel, string> = {
@@ -264,6 +267,14 @@ export default function CaregiverPatientDetailScreen() {
               <Text style={styles.situationBody}>{situationStyle.body}</Text>
             </View>
           </View>
+          {openConcern && !activeSos && (
+            <MlExplainBadge
+              strategy={openConcern.alertStrategy}
+              confidence={openConcern.mlConfidence}
+              reasoning={openConcern.mlReasoning}
+              topFactorsJson={openConcern.mlTopFactorsJson}
+            />
+          )}
           {(activeSos || openConcern) && (
             <TouchableOpacity
               style={[styles.goAlertsBtn, { backgroundColor: activeSos ? Colors.emergency : Colors.indigo }]}
@@ -284,6 +295,10 @@ export default function CaregiverPatientDetailScreen() {
             {reportMutation.isPending ? 'Generating Report…' : '📄 Export 30-Day Clinical Visit Report'}
           </Text>
         </TouchableOpacity>
+
+        {/* 1-Tap Visit Summary Sheet & Vitals/Adherence Trends (Phase 20) */}
+        {username ? <VisitSummaryButton patientUsername={username} /> : null}
+        {username ? <VitalsTrendsCard patientUsername={username} /> : null}
 
         {/* Today's Snapshot */}
         <Text style={styles.sectionTitle}>Today's Care Snapshot</Text>

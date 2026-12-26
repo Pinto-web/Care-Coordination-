@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import axios from 'axios';
-import * as SecureStore from 'expo-secure-store';
+import { deleteStorageItem, getStorageItem, setStorageItem } from '../utils/storage';
 import { api } from '../api/client';
 import { queryClient } from '../api/queryClient';
 import { unregisterPushToken, clearDoseReminders } from '../notifications/push';
@@ -41,9 +41,9 @@ export const useAuthStore = create<AuthState>((set) => ({
   isAuthenticated: false,
 
   setUser: async (user, accessToken, refreshToken) => {
-    await SecureStore.setItemAsync('access_token', accessToken);
-    await SecureStore.setItemAsync('refresh_token', refreshToken);
-    await SecureStore.setItemAsync('user', JSON.stringify(user));
+    await setStorageItem('access_token', accessToken);
+    await setStorageItem('refresh_token', refreshToken);
+    await setStorageItem('user', JSON.stringify(user));
     set({ user, isAuthenticated: true, isLoading: false });
   },
 
@@ -55,8 +55,8 @@ export const useAuthStore = create<AuthState>((set) => ({
       // Best-effort server-side refresh token revocation (direct axios call avoids 401 refresh loops)
       try {
         const [accessToken, refreshToken] = await Promise.all([
-          SecureStore.getItemAsync('access_token'),
-          SecureStore.getItemAsync('refresh_token'),
+          getStorageItem('access_token'),
+          getStorageItem('refresh_token'),
         ]);
         if (accessToken) {
           const baseURL = api.defaults.baseURL ?? '';
@@ -71,9 +71,9 @@ export const useAuthStore = create<AuthState>((set) => ({
       }
       queryClient.clear();
       useCaregiverStore.getState().reset();
-      await SecureStore.deleteItemAsync('access_token');
-      await SecureStore.deleteItemAsync('refresh_token');
-      await SecureStore.deleteItemAsync('user');
+      await deleteStorageItem('access_token');
+      await deleteStorageItem('refresh_token');
+      await deleteStorageItem('user');
       set({ user: null, isAuthenticated: false, isLoading: false });
     })().finally(() => {
       logoutInFlight = null;
@@ -83,8 +83,8 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   loadFromStorage: async () => {
     try {
-      const userStr = await SecureStore.getItemAsync('user');
-      const token = await SecureStore.getItemAsync('access_token');
+      const userStr = await getStorageItem('user');
+      const token = await getStorageItem('access_token');
       if (userStr && token) {
         const user = JSON.parse(userStr) as AuthUser;
         set({ user, isAuthenticated: true, isLoading: false });

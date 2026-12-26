@@ -1,6 +1,6 @@
 import { getDb } from '../../db';
 import { adherenceLogs, medications, wellnessCheckins, riskAssessments, caregiverAlerts, users } from '../../db/schema';
-import { eq, and, gte, lte } from 'drizzle-orm';
+import { eq, and, gte, lte, asc } from 'drizzle-orm';
 import { evaluateRisk } from '@medcare/care-engine';
 import type { AdherenceLogInput, MedicationInput } from '@medcare/care-engine';
 import { getLocalClock, shiftDateStr } from '../../shared/timezone';
@@ -282,5 +282,161 @@ export const riskService = {
       .returning();
 
     return { success: true, alert, log };
+  },
+
+  /**
+   * Phase 20: Daily 7–30 day adherence & vitals time-series for trend charts.
+   */
+  async getTrends(patientUsername: string, rawDays = 14) {
+    const days = Math.max(7, Math.min(30, Math.floor(Number(rawDays) || 14)));
+    const targetPatient = patientUsername.trim().toLowerCase();
+    const db = getDb();
+
+    const [patientRow] = await db
+      .select({ timezone: users.timezone })
+      .from(users)
+      .where(eq(users.patientUsername, targetPatient))
+      .limit(1);
+
+    const clock = getLocalClock(new Date(), patientRow?.timezone);
+    const today = clock.dateStr;
+    const startDate = shiftDateStr(today, -(days - 1));
+
+    const [logs, checkins] = await Promise.all([
+      db
+        .select({
+          date: adherenceLogs.date,
+          status: adherenceLogs.status,
+        })
+        .from(adherenceLogs)
+        .where(and(
+          eq(adherenceLogs.patientUsername, targetPatient),
+          gte(adherenceLogs.date, startDate),
+          lte(adherenceLogs.date, today),
+        )),
+      db
+        .select({
+          date: wellnessCheckins.date,
+          mood: wellnessCheckins.mood,
+          painLevel: wellnessCheckins.painLevel,
+          bpSystolic: wellnessCheckins.bpSystolic,
+          bpDiastolic: wellnessCheckins.bpDiastolic,
+          bloodGlucose: wellnessCheckins.bloodGlucose,
+          spo2: wellnessCheckins.spo2,
+          heartRate: wellnessCheckins.heartRate,
+        })
+        .from(wellnessCheckins)
+        .where(and(
+          eq(wellnessCheckins.patientUsername, targetPatient),
+          gte(wellnessCheckins.date, startDate),
+          lte(wellnessCheckins.date, today),
+        ))
+        .orderBy(asc(wellnessCheckins.date)),
+    ]);
+
+    const logByDate = new Map<string, { taken: number; missed: number; skipped: number }>();
+    for (const l of logs) {
+      const bucket = logByDate.get(l.date) ?? { taken: 0, missed: 0, skipped: 0 };
+      if (l.status === 'taken') bucket.taken += 1;
+      else if (l.status === 'missed') bucket.missed += 1;
+      else if (l.status === 'skipped') bucket.skipped += 1;
+      logByDate.set(l.date, bucket);
+    }
+
+    const checkinByDate = new Map<string, typeof checkins[number]>();
+    for (const c of checkins) {
+      checkinByDate.set(c.date, c);
+    }
+
+    const points = [] as Array<{
+      date: string;
+      label: string;
+      taken: number;
+      missed: number;
+      skipped: number;
+      adherencePct: number | null;
+      mood: string | null;
+      painLevel: number | null;
+      bpSystolic: number | null;
+      bpDiastolic: number | null;
+      bloodGlucose: number | null;
+      spo2: number | null;
+      heartRate: number | null;
+    }>;
+
+    let totalTaken = 0;
+    let totalMissed = 0;
+    let painSum = 0;
+    let painCount = 0;
+    let latestVitals: {
+      date: string;
+      bpSystolic: number | null;
+      bpDiastolic: number | null;
+      bloodGlucose: number | null;
+      spo2: number | null;
+      heartRate: number | null;
+      painLevel: number | null;
+    } | null = null;
+
+    for (let offset = -(days - 1); offset <= 0; offset++) {
+      const d = shiftDateStr(today, offset);
+      const lb = logByDate.get(d);
+      const taken = lb?.taken ?? 0;
+      const missed = lb?.missed ?? 0;
+      const skipped = lb?.skipped ?? 0;
+      totalTaken += taken;
+      totalMissed += missed;
+      const adherencePct = taken + missed > 0 ? Math.round((taken / (taken + missed)) * 100) : null;
+
+      const c = checkinByDate.get(d);
+      const painLevel = c?.painLevel ?? null;
+      if (painLevel !== null) {
+        painSum += painLevel;
+        painCount += 1;
+      }
+      if (c && (c.bpSystolic !== null || c.bloodGlucose !== null || c.spo2 !== null || c.heartRate !== null || c.painLevel !== null)) {
+        latestVitals = {
+          date: d,
+          bpSystolic: c.bpSystolic ?? null,
+          bpDiastolic: c.bpDiastolic ?? null,
+          bloodGlucose: c.bloodGlucose ?? null,
+          spo2: c.spo2 ?? null,
+          heartRate: c.heartRate ?? null,
+          painLevel: c.painLevel ?? null,
+        };
+      }
+
+      points.push({
+        date: d,
+        label: d.slice(5), // MM-DD
+        taken,
+        missed,
+        skipped,
+        adherencePct,
+        mood: c?.mood ?? null,
+        painLevel,
+        bpSystolic: c?.bpSystolic ?? null,
+        bpDiastolic: c?.bpDiastolic ?? null,
+        bloodGlucose: c?.bloodGlucose ?? null,
+        spo2: c?.spo2 ?? null,
+        heartRate: c?.heartRate ?? null,
+      });
+    }
+
+    return {
+      patientUsername: targetPatient,
+      days,
+      startDate,
+      endDate: today,
+      summary: {
+        avgAdherencePct: totalTaken + totalMissed > 0 ? Math.round((totalTaken / (totalTaken + totalMissed)) * 100) : null,
+        totalTaken,
+        totalMissed,
+        checkinDays: checkinByDate.size,
+        avgPainLevel: painCount > 0 ? Number((painSum / painCount).toFixed(1)) : null,
+        latestVitals,
+      },
+      points,
+    };
   },
 };

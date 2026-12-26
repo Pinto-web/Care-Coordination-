@@ -79,6 +79,10 @@ export const caregiverAlerts = pgTable('caregiver_alerts', {
   digestSentAt: timestamp('digest_sent_at', { withTimezone: true }),
   feedbackLabel: text('feedback_label'), // 'acted' | 'not_acted' | 'not_relevant'
   mlContextJson: text('ml_context_json'), // Phase 17 (H13) — exact inference feature vector snapshot for closed-loop retraining
+  // Phase 20 — Explainable ML decision metadata
+  mlConfidence: real('ml_confidence'),
+  mlReasoning: text('ml_reasoning'),
+  mlTopFactorsJson: text('ml_top_factors_json'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   openConcernUidx: uniqueIndex('caregiver_alerts_open_concern_uidx')

@@ -4,6 +4,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuthStore } from '../../src/store/auth.store';
 import { useAdherence } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
+import { VitalsTrendsCard } from '../../src/components/VitalsTrendsCard';
+import { VisitSummaryButton } from '../../src/components/VisitSummaryButton';
 
 export default function AdherenceScreen() {
   const { colors: Colors } = useTheme();
@@ -49,6 +51,10 @@ export default function AdherenceScreen() {
             <MiniStat label="Streak" value={`🔥 ${stats.streakDays ?? 0}d`} color={Colors.white} />
           </View>
         </View>
+
+        {/* Printable / Shareable Doctor Visit Summary & 7d/14d/30d Vitals Trends (Phase 20) */}
+        {pUsername ? <VisitSummaryButton patientUsername={pUsername} label="🩺 Print / Share Doctor Visit Sheet" /> : null}
+        {pUsername ? <VitalsTrendsCard patientUsername={pUsername} /> : null}
 
         {/* 7-Day Chart */}
         <Text style={styles.sectionTitle}>Last 7 Days</Text>

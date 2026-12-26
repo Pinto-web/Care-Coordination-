@@ -1,14 +1,27 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { getDb } from '../../db';
-import { appointments, patientDocuments, users } from '../../db/schema';
+import {
+  adherenceLogs,
+  appointments,
+  clinicalNotes,
+  medications,
+  medicationTimeSlots,
+  patientAllergies,
+  patientDiseases,
+  patientDocuments,
+  riskAssessments,
+  users,
+  wellnessCheckins,
+} from '../../db/schema';
 import { authenticate } from '../../middleware/auth';
 import { validate } from '../../middleware/validate';
 import { validateUuidParam } from '../../middleware/validateUuid';
 import { careCircleService } from '../care-circle/care-circle.service';
 import { recordClinicalEvent } from '../coordinator/coordinator.service';
 import { recordAuditLog } from '../../shared/audit';
+import { getLocalClock, shiftDateStr } from '../../shared/timezone';
 
 const router = Router();
 
@@ -229,6 +242,191 @@ router.delete('/documents/:id', authenticate, validateUuidParam(), async (req: R
     await db.delete(patientDocuments).where(eq(patientDocuments.id, existing.id));
     await recordAuditLog({ action: 'DOCUMENT_DELETED', resourceType: 'patient_document', resourceId: existing.id, req });
     res.json({ success: true });
+  } catch (err) { next(err); }
+});
+
+// ─── Phase 20: Clinical Visit Summary / Doctor Sheet ──────────────────────────
+
+// GET /api/v1/records/visit-summary?patientUsername=john
+router.get('/visit-summary', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins cannot export individual patient clinical summaries.' });
+      return;
+    }
+    const { patientUsername } = req.query as { patientUsername?: string };
+    const target = (patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const [patient] = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        patientUsername: users.patientUsername,
+        phone: users.phone,
+        hospital: users.hospital,
+        assignedDoctorName: users.assignedDoctorName,
+        assignedDoctorEmail: users.assignedDoctorEmail,
+        timezone: users.timezone,
+        age: users.age,
+        weightKg: users.weightKg,
+        egfr: users.egfr,
+      })
+      .from(users)
+      .where(and(eq(users.role, 'patient'), eq(users.patientUsername, target)))
+      .limit(1);
+
+    if (!patient) {
+      res.status(404).json({ error: `Patient "${target}" not found.` });
+      return;
+    }
+
+    const clock = getLocalClock(new Date(), patient.timezone);
+    const today = clock.dateStr;
+    const cutoff30d = shiftDateStr(today, -29);
+
+    const [
+      activeMeds,
+      allergies,
+      conditions,
+      logs30d,
+      recentCheckins,
+      latestRiskRows,
+      upcomingAppointments,
+      recentNotes,
+    ] = await Promise.all([
+      db
+        .select()
+        .from(medications)
+        .where(and(eq(medications.patientUsername, target), eq(medications.active, true)))
+        .orderBy(asc(medications.name)),
+      db
+        .select()
+        .from(patientAllergies)
+        .where(eq(patientAllergies.patientId, patient.id))
+        .orderBy(desc(patientAllergies.createdAt)),
+      db
+        .select()
+        .from(patientDiseases)
+        .where(eq(patientDiseases.patientId, patient.id))
+        .orderBy(desc(patientDiseases.createdAt)),
+      db
+        .select({ status: adherenceLogs.status })
+        .from(adherenceLogs)
+        .where(and(
+          eq(adherenceLogs.patientUsername, target),
+          gte(adherenceLogs.date, cutoff30d),
+          lte(adherenceLogs.date, today),
+        )),
+      db
+        .select()
+        .from(wellnessCheckins)
+        .where(eq(wellnessCheckins.patientUsername, target))
+        .orderBy(desc(wellnessCheckins.date))
+        .limit(10),
+      db
+        .select()
+        .from(riskAssessments)
+        .where(eq(riskAssessments.patientUsername, target))
+        .orderBy(desc(riskAssessments.evaluatedAt))
+        .limit(1),
+      db
+        .select()
+        .from(appointments)
+        .where(and(eq(appointments.patientUsername, target), eq(appointments.status, 'scheduled')))
+        .orderBy(asc(appointments.scheduledAt))
+        .limit(10),
+      db
+        .select({
+          id: clinicalNotes.id,
+          category: clinicalNotes.category,
+          note: clinicalNotes.note,
+          authorName: clinicalNotes.doctorName,
+          createdAt: clinicalNotes.createdAt,
+        })
+        .from(clinicalNotes)
+        .where(eq(clinicalNotes.patientUsername, target))
+        .orderBy(desc(clinicalNotes.createdAt))
+        .limit(5),
+    ]);
+
+    const medIds = activeMeds.map((m) => m.id);
+    const slotRows = medIds.length > 0
+      ? await db.select().from(medicationTimeSlots).where(inArray(medicationTimeSlots.medicationId, medIds))
+      : [];
+    const slotsByMed = new Map<string, Array<{ slot: string; time: string }>>();
+    for (const s of slotRows) {
+      const list = slotsByMed.get(s.medicationId) ?? [];
+      list.push({ slot: s.slot, time: s.time });
+      slotsByMed.set(s.medicationId, list);
+    }
+
+    const taken30 = logs30d.filter((l) => l.status === 'taken').length;
+    const missed30 = logs30d.filter((l) => l.status === 'missed').length;
+    const skipped30 = logs30d.filter((l) => l.status === 'skipped').length;
+    const adherencePct30d = taken30 + missed30 > 0 ? Math.round((taken30 / (taken30 + missed30)) * 100) : null;
+
+    await recordAuditLog({ action: 'VISIT_SUMMARY_EXPORTED', resourceType: 'visit_summary', resourceId: patient.id, req });
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      patient: {
+        name: patient.name,
+        patientUsername: patient.patientUsername,
+        phone: patient.phone,
+        hospital: patient.hospital,
+        assignedDoctorName: patient.assignedDoctorName,
+        age: patient.age,
+        weightKg: patient.weightKg,
+        egfr: patient.egfr,
+      },
+      adherence30d: {
+        startDate: cutoff30d,
+        endDate: today,
+        taken: taken30,
+        missed: missed30,
+        skipped: skipped30,
+        adherencePct: adherencePct30d,
+      },
+      activeMedications: activeMeds.map((m) => ({
+        id: m.id,
+        name: m.name,
+        dosage: m.dosage,
+        category: m.category,
+        mealRelation: m.mealRelation,
+        criticality: m.criticality,
+        pillsRemaining: m.pillsRemaining,
+        prescribedByDoctor: m.prescribedByDoctor,
+        overrideReason: m.overrideReason,
+        timeSlots: slotsByMed.get(m.id) ?? [],
+      })),
+      allergies: allergies.map((a) => ({
+        allergen: a.allergen,
+        reaction: a.reaction,
+        severity: a.severity,
+      })),
+      conditions: conditions.map((d) => ({
+        diseaseName: d.diseaseName,
+        severity: d.severity,
+        notes: d.notes,
+        diagnosedByDoctor: d.diagnosedByDoctor,
+      })),
+      latestRisk: latestRiskRows[0] ?? null,
+      recentVitals: recentCheckins.map((c) => ({
+        date: c.date,
+        mood: c.mood,
+        painLevel: c.painLevel,
+        symptoms: c.symptoms ?? [],
+        bpSystolic: c.bpSystolic,
+        bpDiastolic: c.bpDiastolic,
+        bloodGlucose: c.bloodGlucose,
+        spo2: c.spo2,
+        heartRate: c.heartRate,
+      })),
+      upcomingAppointments,
+      recentClinicalNotes: recentNotes,
+    });
   } catch (err) { next(err); }
 });
 

@@ -276,6 +276,10 @@ async function main() {
   const phase17Sql = fs.readFileSync(path.resolve(__dirname, 'sql/phase17.sql'), 'utf8');
   await run(client, 'phase17.sql', phase17Sql);
 
+  console.log('\n→ Applying Phase 20 schema extensions (sql/phase20.sql)...');
+  const phase20Sql = fs.readFileSync(path.resolve(__dirname, 'sql/phase20.sql'), 'utf8');
+  await run(client, 'phase20.sql', phase20Sql);
+
   // Verify all tables
   console.log('\n→ Verifying tables...');
   const { rows } = await client.query(`

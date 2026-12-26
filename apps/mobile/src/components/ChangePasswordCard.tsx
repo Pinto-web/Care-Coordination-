@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { View, Text, StyleSheet, TextInput, TouchableOpacity, Alert, ActivityIndicator } from 'react-native';
-import * as SecureStore from 'expo-secure-store';
+import { setStorageItem } from '../utils/storage';
 import { useChangePassword } from '../api/hooks';
 import { Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../theme';
 
@@ -25,8 +25,8 @@ export function ChangePasswordCard() {
     }
     try {
       const res = await changePw.mutateAsync({ currentPassword, newPassword });
-      await SecureStore.setItemAsync('access_token', res.accessToken);
-      await SecureStore.setItemAsync('refresh_token', res.refreshToken);
+      await setStorageItem('access_token', res.accessToken);
+      await setStorageItem('refresh_token', res.refreshToken);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');

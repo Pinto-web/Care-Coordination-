@@ -11,6 +11,7 @@ import {
 import { useCaregiverStore } from '../../src/store/caregiver.store';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
 import { LinkedPatientsPanel } from '../../src/components/CareCircle';
+import { MlExplainBadge } from '../../src/components/MlExplainBadge';
 
 type AlertItem = {
   id: string;
@@ -24,6 +25,9 @@ type AlertItem = {
   resolvedBy?: string | null;
   digestSentAt?: string | null;
   feedbackLabel?: FeedbackLabel | null;
+  mlConfidence?: number | null;
+  mlReasoning?: string | null;
+  mlTopFactorsJson?: string | null;
   createdAt: string;
   caregiverAction?: string;
 };
@@ -158,6 +162,12 @@ export default function CaregiverAlertsScreen() {
                   ) : null}
                 </View>
                 <Text style={styles.alertMsg}>{item.message}</Text>
+                <MlExplainBadge
+                  strategy={item.alertStrategy}
+                  confidence={item.mlConfidence}
+                  reasoning={item.mlReasoning}
+                  topFactorsJson={item.mlTopFactorsJson}
+                />
                 <Text style={styles.alertMeta}>{new Date(item.createdAt).toLocaleString()}</Text>
 
                 {!isResolved && item.triggerType !== 'SOS' && (

@@ -24,6 +24,22 @@ router.get('/', authenticate, async (req: Request, res: Response, next: NextFunc
   } catch (err) { next(err); }
 });
 
+// GET /api/v1/risk/trends?patientUsername=john&days=14
+router.get('/trends', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins do not have access to individual patient clinical vitals trends.' });
+      return;
+    }
+    const { patientUsername, days } = req.query as { patientUsername?: string; days?: string };
+    const target = patientUsername || req.user!.patientUsername || '';
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+    const parsedDays = days !== undefined ? Number(days) : 14;
+    const result = await riskService.getTrends(target, Number.isFinite(parsedDays) ? parsedDays : 14);
+    res.json(result);
+  } catch (err) { next(err); }
+});
+
 // POST /api/v1/risk/simulate-missed-event (dev/test only — disabled in production)
 router.post('/simulate-missed-event', authenticate, validate(simulateMissedSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {

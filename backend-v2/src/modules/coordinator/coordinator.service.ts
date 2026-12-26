@@ -38,6 +38,20 @@ export interface MlContextSnapshot {
   caregiverActedRate30d: number;
 }
 
+export interface MlTopFactor {
+  factor: string;
+  label: string;
+  impact: number;
+  direction: 'supports' | 'opposes';
+}
+
+export interface MlDecisionResult {
+  strategy: 'SEND' | 'GROUP' | 'DEFER';
+  confidence: number | null;
+  reasoning: string | null;
+  topFactorsJson: string | null;
+}
+
 const RANK: Record<string, number> = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
 
 /**
@@ -140,7 +154,14 @@ export const coordinator = {
       inferredTrigger,
     );
     const mlContextJson = JSON.stringify(mlContext);
-    const strategy = await coordinator.decideStrategy(patient, severity, assessment.missedDosesCount ?? 0, assessment.adherencePct7Days ?? 100, mlContext);
+    const decision = await coordinator.decideStrategyWithExplanation(
+      patient,
+      severity,
+      assessment.missedDosesCount ?? 0,
+      assessment.adherencePct7Days ?? 100,
+      mlContext,
+    );
+    const strategy = decision.strategy;
     const factors = (assessment.riskFactors ?? []).join('; ') || 'Risk factors detected';
     const message = `${factors}. ${assessment.recommendation ?? ''}`.trim();
     const title = `${severity} care concern for ${patient}`;
@@ -156,6 +177,9 @@ export const coordinator = {
         triggerType: 'HIGH_RISK_COMBINATION',
         elderlyName: patient,
         mlContextJson,
+        mlConfidence: decision.confidence,
+        mlReasoning: decision.reasoning,
+        mlTopFactorsJson: decision.topFactorsJson,
       }).onConflictDoNothing().returning();
 
       if (inserted[0]) {
@@ -193,6 +217,9 @@ export const coordinator = {
         severity,
         alertStrategy: strategy,
         mlContextJson: open.mlContextJson ?? mlContextJson,
+        mlConfidence: decision.confidence ?? open.mlConfidence,
+        mlReasoning: decision.reasoning ?? open.mlReasoning,
+        mlTopFactorsJson: decision.topFactorsJson ?? open.mlTopFactorsJson,
         ...(rose ? { acknowledged: false, acknowledgedAt: null } : {}),
       })
       .where(eq(caregiverAlerts.id, open.id));
@@ -358,17 +385,31 @@ export const coordinator = {
 
   /**
    * Safety invariant: HIGH and CRITICAL concerns ALWAYS use 'SEND' and never consult ML.
-   * For LOW and MEDIUM alerts, consult ML service (/v1/prioritize) with safe fallback to 'GROUP'.
+   * For LOW and MEDIUM alerts, consult ML service (/v1/prioritize) and return strategy + explainability.
    */
-  async decideStrategy(
+  async decideStrategyWithExplanation(
     patient: string,
     severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL',
     missedDosesToday: number,
     adherenceRate7Day = 100,
     precomputedContext?: MlContextSnapshot,
-  ): Promise<'SEND' | 'GROUP' | 'DEFER'> {
-    if (severity === 'HIGH' || severity === 'CRITICAL') return 'SEND';
-    if (!env.ML_SERVICE_URL || env.NODE_ENV === 'test') return 'GROUP';
+  ): Promise<MlDecisionResult> {
+    if (severity === 'HIGH' || severity === 'CRITICAL') {
+      return {
+        strategy: 'SEND',
+        confidence: 1.0,
+        reasoning: `Deterministic clinical rule engine: ${severity} alerts always send immediately (ML bypassed).`,
+        topFactorsJson: null,
+      };
+    }
+    if (!env.ML_SERVICE_URL || env.NODE_ENV === 'test') {
+      return {
+        strategy: 'GROUP',
+        confidence: null,
+        reasoning: 'Safe default: batched into caregiver digest while ML prioritization is offline.',
+        topFactorsJson: null,
+      };
+    }
 
     try {
       const ctx = precomputedContext ?? await coordinator.captureMlContext(patient, missedDosesToday, adherenceRate7Day);
@@ -397,11 +438,54 @@ export const coordinator = {
           caregiverActedRate30d: ctx.caregiverActedRate30d,
         }),
       });
-      if (!res.ok) return 'GROUP';
-      const json = (await res.json()) as { recommendation?: 'SEND' | 'GROUP' | 'DEFER' };
-      return json.recommendation === 'SEND' || json.recommendation === 'DEFER' ? json.recommendation : 'GROUP';
+      if (!res.ok) {
+        return {
+          strategy: 'GROUP',
+          confidence: null,
+          reasoning: 'Safe fallback: batched into caregiver digest (ML service unavailable).',
+          topFactorsJson: null,
+        };
+      }
+      const json = (await res.json()) as {
+        recommendation?: 'SEND' | 'GROUP' | 'DEFER';
+        confidence?: number;
+        reasoning?: string;
+        top_factors?: MlTopFactor[];
+      };
+      const strategy: 'SEND' | 'GROUP' | 'DEFER' =
+        json.recommendation === 'SEND' || json.recommendation === 'DEFER' ? json.recommendation : 'GROUP';
+      return {
+        strategy,
+        confidence: typeof json.confidence === 'number' ? json.confidence : null,
+        reasoning: typeof json.reasoning === 'string' ? json.reasoning : null,
+        topFactorsJson: Array.isArray(json.top_factors) && json.top_factors.length > 0
+          ? JSON.stringify(json.top_factors)
+          : null,
+      };
     } catch {
-      return 'GROUP';
+      return {
+        strategy: 'GROUP',
+        confidence: null,
+        reasoning: 'Safe fallback: batched into caregiver digest (ML service timeout).',
+        topFactorsJson: null,
+      };
     }
+  },
+
+  async decideStrategy(
+    patient: string,
+    severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL',
+    missedDosesToday: number,
+    adherenceRate7Day = 100,
+    precomputedContext?: MlContextSnapshot,
+  ): Promise<'SEND' | 'GROUP' | 'DEFER'> {
+    const decision = await coordinator.decideStrategyWithExplanation(
+      patient,
+      severity,
+      missedDosesToday,
+      adherenceRate7Day,
+      precomputedContext,
+    );
+    return decision.strategy;
   },
 };

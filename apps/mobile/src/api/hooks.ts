@@ -912,6 +912,129 @@ export const useAuditLogs = (action?: string, enabled = true) =>
     enabled,
   });
 
+export interface RiskTrendPoint {
+  date: string;
+  label: string;
+  taken: number;
+  missed: number;
+  skipped: number;
+  adherencePct: number | null;
+  mood: string | null;
+  painLevel: number | null;
+  bpSystolic: number | null;
+  bpDiastolic: number | null;
+  bloodGlucose: number | null;
+  spo2: number | null;
+  heartRate: number | null;
+}
+
+export interface RiskTrendsResponse {
+  patientUsername: string;
+  days: number;
+  startDate: string;
+  endDate: string;
+  summary: {
+    avgAdherencePct: number | null;
+    totalTaken: number;
+    totalMissed: number;
+    checkinDays: number;
+    avgPainLevel: number | null;
+    latestVitals: {
+      date: string;
+      bpSystolic: number | null;
+      bpDiastolic: number | null;
+      bloodGlucose: number | null;
+      spo2: number | null;
+      heartRate: number | null;
+      painLevel: number | null;
+    } | null;
+  };
+  points: RiskTrendPoint[];
+}
+
+export const useRiskTrends = (patientUsername?: string, days: 7 | 14 | 30 = 14) =>
+  useQuery<RiskTrendsResponse>({
+    queryKey: ['risk-trends', patientUsername, days],
+    queryFn: () =>
+      api.get('/risk/trends', { params: { patientUsername, days } }).then(r => r.data),
+    enabled: !!patientUsername,
+    staleTime: 30_000,
+  });
+
+export interface VisitSummaryResponse {
+  generatedAt: string;
+  patient: {
+    name: string;
+    patientUsername: string | null;
+    phone: string | null;
+    hospital: string | null;
+    assignedDoctorName: string | null;
+    age: number | null;
+    weightKg: number | null;
+    egfr: number | null;
+  };
+  adherence30d: {
+    startDate: string;
+    endDate: string;
+    taken: number;
+    missed: number;
+    skipped: number;
+    adherencePct: number | null;
+  };
+  activeMedications: Array<{
+    id: string;
+    name: string;
+    dosage: string;
+    category: string | null;
+    mealRelation: string | null;
+    criticality: string | null;
+    pillsRemaining: number | null;
+    prescribedByDoctor: string;
+    overrideReason: string | null;
+    timeSlots: Array<{ slot: string; time: string }>;
+  }>;
+  allergies: Array<{ allergen: string; reaction: string | null; severity: string | null }>;
+  conditions: Array<{ diseaseName: string; severity: string | null; notes: string | null; diagnosedByDoctor: string | null }>;
+  latestRisk: {
+    riskLevel: string;
+    riskScore: number | null;
+    riskFactors: string[] | null;
+    recommendation: string | null;
+    evaluatedAt: string;
+  } | null;
+  recentVitals: Array<{
+    date: string;
+    mood: string | null;
+    painLevel: number | null;
+    symptoms: string[];
+    bpSystolic: number | null;
+    bpDiastolic: number | null;
+    bloodGlucose: number | null;
+    spo2: number | null;
+    heartRate: number | null;
+  }>;
+  upcomingAppointments: Array<{
+    id: string;
+    title: string;
+    doctorName: string | null;
+    location: string | null;
+    scheduledAt: string;
+  }>;
+  recentClinicalNotes: Array<{
+    id: string;
+    category: string;
+    note: string;
+    authorName: string | null;
+    createdAt: string;
+  }>;
+}
+
+export const useFetchVisitSummary = () =>
+  useMutation({
+    mutationFn: (patientUsername: string) =>
+      api.get<VisitSummaryResponse>('/records/visit-summary', { params: { patientUsername } }).then(r => r.data),
+  });
+
 export const useChangePassword = () =>
   useMutation({
     mutationFn: (data: { currentPassword: string; newPassword: string }) =>

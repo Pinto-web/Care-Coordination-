@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { Platform, View } from 'react-native';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -44,18 +45,30 @@ function RootLayoutNav() {
     }
   }, [user, isLoading, segments]);
 
+  const stackTree = (
+    <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
+      <Stack.Screen name="index" />
+      <Stack.Screen name="(auth)" />
+      <Stack.Screen name="(patient)" />
+      <Stack.Screen name="(caregiver)" />
+      <Stack.Screen name="(doctor)" />
+      <Stack.Screen name="(hospital-admin)" />
+    </Stack>
+  );
+
   return (
     <>
       <StatusBar style={isDark ? 'light' : 'dark'} />
       <AppBootstrap />
-      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
-        <Stack.Screen name="index" />
-        <Stack.Screen name="(auth)" />
-        <Stack.Screen name="(patient)" />
-        <Stack.Screen name="(caregiver)" />
-        <Stack.Screen name="(doctor)" />
-        <Stack.Screen name="(hospital-admin)" />
-      </Stack>
+      {Platform.OS === 'web' ? (
+        <View style={{ flex: 1, backgroundColor: colors.subtle, alignItems: 'center' }}>
+          <View style={{ flex: 1, width: '100%', maxWidth: 960, backgroundColor: colors.background }}>
+            {stackTree}
+          </View>
+        </View>
+      ) : (
+        stackTree
+      )}
     </>
   );
 }
