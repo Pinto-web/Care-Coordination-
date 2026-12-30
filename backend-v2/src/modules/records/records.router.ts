@@ -430,4 +430,170 @@ router.get('/visit-summary', authenticate, async (req: Request, res: Response, n
   } catch (err) { next(err); }
 });
 
+// ─── Phase 22: Emergency Medical ID ("ICE Card") ─────────────────────────────
+
+const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'Unknown'] as const;
+
+const updateMedicalIdSchema = z.object({
+  patientUsername: z.string().trim().min(1).toLowerCase().optional(),
+  bloodGroup: z.enum(BLOOD_GROUPS).nullable().optional(),
+  emergencyContactName: z.string().trim().max(120).nullable().optional(),
+  emergencyContactPhone: z.string().trim().max(40).nullable().optional(),
+  emergencyContactRelation: z.string().trim().max(60).nullable().optional(),
+  medicalIdNotes: z.string().trim().max(500).nullable().optional(),
+});
+
+const HIGH_RISK_MED_RE = /warfarin|apixaban|rivaroxaban|dabigatran|clopidogrel|aspirin|insulin|metformin|digoxin|amiodarone|nitroglycerin|epinephrine/i;
+
+// GET /api/v1/records/medical-id?patientUsername=john
+router.get('/medical-id', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins do not have access to individual patient Medical IDs.' });
+      return;
+    }
+    const { patientUsername } = req.query as { patientUsername?: string };
+    const target = (patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const [patient] = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        patientUsername: users.patientUsername,
+        phone: users.phone,
+        hospital: users.hospital,
+        assignedDoctorName: users.assignedDoctorName,
+        assignedDoctorEmail: users.assignedDoctorEmail,
+        age: users.age,
+        weightKg: users.weightKg,
+        egfr: users.egfr,
+        bloodGroup: users.bloodGroup,
+        emergencyContactName: users.emergencyContactName,
+        emergencyContactPhone: users.emergencyContactPhone,
+        emergencyContactRelation: users.emergencyContactRelation,
+        medicalIdNotes: users.medicalIdNotes,
+      })
+      .from(users)
+      .where(and(eq(users.role, 'patient'), eq(users.patientUsername, target)))
+      .limit(1);
+
+    if (!patient) {
+      res.status(404).json({ error: `Patient "${target}" not found.` });
+      return;
+    }
+
+    const [activeMeds, allergies, conditions] = await Promise.all([
+      db
+        .select()
+        .from(medications)
+        .where(and(eq(medications.patientUsername, target), eq(medications.active, true)))
+        .orderBy(asc(medications.name)),
+      db
+        .select()
+        .from(patientAllergies)
+        .where(eq(patientAllergies.patientId, patient.id))
+        .orderBy(desc(patientAllergies.createdAt)),
+      db
+        .select()
+        .from(patientDiseases)
+        .where(eq(patientDiseases.patientId, patient.id))
+        .orderBy(desc(patientDiseases.createdAt)),
+    ]);
+
+    const criticalMedications = activeMeds
+      .filter(
+        (m) =>
+          m.criticality === 'critical' ||
+          m.criticality === 'high' ||
+          HIGH_RISK_MED_RE.test(`${m.name} ${m.category ?? ''}`),
+      )
+      .map((m) => ({
+        id: m.id,
+        name: m.name,
+        dosage: m.dosage,
+        criticality: m.criticality,
+        category: m.category,
+      }));
+
+    res.json({
+      patient: {
+        name: patient.name,
+        patientUsername: patient.patientUsername,
+        phone: patient.phone,
+        hospital: patient.hospital,
+        assignedDoctorName: patient.assignedDoctorName,
+        age: patient.age,
+        weightKg: patient.weightKg,
+        egfr: patient.egfr,
+        bloodGroup: patient.bloodGroup,
+        emergencyContactName: patient.emergencyContactName,
+        emergencyContactPhone: patient.emergencyContactPhone,
+        emergencyContactRelation: patient.emergencyContactRelation,
+        medicalIdNotes: patient.medicalIdNotes,
+      },
+      allergies: allergies.map((a) => ({
+        id: a.id,
+        allergen: a.allergen,
+        reaction: a.reaction,
+        severity: a.severity,
+      })),
+      conditions: conditions.map((d) => ({
+        id: d.id,
+        diseaseName: d.diseaseName,
+        severity: d.severity,
+      })),
+      criticalMedications,
+      activeMedicationsCount: activeMeds.length,
+    });
+  } catch (err) { next(err); }
+});
+
+// PATCH /api/v1/records/medical-id
+router.patch('/medical-id', authenticate, validate(updateMedicalIdSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins cannot modify individual patient Medical IDs.' });
+      return;
+    }
+    const body = req.body as z.infer<typeof updateMedicalIdSchema>;
+    const target = (body.patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const [patient] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.role, 'patient'), eq(users.patientUsername, target)))
+      .limit(1);
+    if (!patient) {
+      res.status(404).json({ error: `Patient "${target}" not found.` });
+      return;
+    }
+
+    const patch: Record<string, unknown> = { updatedAt: new Date() };
+    if (body.bloodGroup !== undefined) patch.bloodGroup = body.bloodGroup;
+    if (body.emergencyContactName !== undefined) patch.emergencyContactName = body.emergencyContactName || null;
+    if (body.emergencyContactPhone !== undefined) patch.emergencyContactPhone = body.emergencyContactPhone || null;
+    if (body.emergencyContactRelation !== undefined) patch.emergencyContactRelation = body.emergencyContactRelation || null;
+    if (body.medicalIdNotes !== undefined) patch.medicalIdNotes = body.medicalIdNotes || null;
+
+    const [updated] = await db
+      .update(users)
+      .set(patch)
+      .where(eq(users.id, patient.id))
+      .returning({
+        bloodGroup: users.bloodGroup,
+        emergencyContactName: users.emergencyContactName,
+        emergencyContactPhone: users.emergencyContactPhone,
+        emergencyContactRelation: users.emergencyContactRelation,
+        medicalIdNotes: users.medicalIdNotes,
+      });
+
+    await recordAuditLog({ action: 'MEDICAL_ID_UPDATED', resourceType: 'medical_id', resourceId: patient.id, req });
+    res.json({ success: true, medicalId: updated });
+  } catch (err) { next(err); }
+});
+
 export default router;

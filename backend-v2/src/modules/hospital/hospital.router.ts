@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { getDb } from '../../db';
 import {
   users, doctorCodes, adminInvitations, hospitals, patientDoctorAssignments, patientDiseases, patientAllergies,
-  medications, medicationTimeSlots, adherenceLogs, wellnessCheckins,
+  medications, medicationTimeSlots, sideEffectReports, adherenceLogs, wellnessCheckins,
   riskAssessments, caregiverAlerts, clinicalEvents, clinicalNotes, careLinks,
   appointments, auditLogs,
 } from '../../db/schema';
@@ -1038,13 +1038,18 @@ router.get('/safety-queue', authenticate, authorize('doctor'), async (req: Reque
     const usernames = myPatients.map((p) => p.patientUsername!.toLowerCase());
     const patientIds = myPatients.map((p) => p.id);
 
-    const [allMeds, allDiseases, allAllergies] = await Promise.all([
+    const [allMeds, allDiseases, allAllergies, allUnreviewedSideEffects] = await Promise.all([
       db
         .select()
         .from(medications)
         .where(and(inArray(medications.patientUsername, usernames), eq(medications.active, true))),
       db.select().from(patientDiseases).where(inArray(patientDiseases.patientId, patientIds)),
       db.select().from(patientAllergies).where(inArray(patientAllergies.patientId, patientIds)),
+      db
+        .select()
+        .from(sideEffectReports)
+        .where(and(inArray(sideEffectReports.patientUsername, usernames), isNull(sideEffectReports.reviewedAt)))
+        .orderBy(desc(sideEffectReports.createdAt)),
     ]);
 
     const medIds = allMeds.map((m) => m.id);
@@ -1062,7 +1067,17 @@ router.get('/safety-queue', authenticate, authorize('doctor'), async (req: Reque
     for (const pat of myPatients) {
       const uname = pat.patientUsername!.toLowerCase();
       const patMeds = allMeds.filter((m) => m.patientUsername.toLowerCase() === uname);
-      if (patMeds.length === 0) continue;
+      const unreviewedSideEffects = allUnreviewedSideEffects
+        .filter((se) => se.patientUsername.toLowerCase() === uname)
+        .map((se) => ({
+          id: se.id,
+          symptom: se.symptom,
+          severity: se.severity,
+          linkedMedicationName: se.linkedMedicationName,
+          isRecentMedChange: se.isRecentMedChange,
+          createdAt: se.createdAt,
+        }));
+      if (patMeds.length === 0 && unreviewedSideEffects.length === 0) continue;
 
       const patDiseases = allDiseases
         .filter((d) => d.patientId === pat.id)
@@ -1122,6 +1137,14 @@ router.get('/safety-queue', authenticate, authorize('doctor'), async (req: Reque
       }
 
       const flags: string[] = [];
+      if (unreviewedSideEffects.length > 0) {
+        const sevCount = unreviewedSideEffects.filter((s) => s.severity === 'Severe').length;
+        flags.push(
+          sevCount > 0
+            ? `${sevCount} SEVERE side effect${sevCount > 1 ? 's' : ''}`
+            : `${unreviewedSideEffects.length} unreviewed side effect${unreviewedSideEffects.length > 1 ? 's' : ''}`,
+        );
+      }
       if (unreviewedOtcMedications.length > 0) flags.push(`${unreviewedOtcMedications.length} unreviewed OTC`);
       if (polypharmacy) flags.push(`Polypharmacy (${patMeds.length} active meds)`);
       const highCount = safetyWarnings.filter((w) => w.severity === 'HIGH').length;
@@ -1130,7 +1153,14 @@ router.get('/safety-queue', authenticate, authorize('doctor'), async (req: Reque
 
       if (flags.length === 0) continue;
 
-      const priorityScore = highCount * 10 + unreviewedOtcMedications.length * 5 + (polypharmacy ? 3 : 0) + safetyWarnings.length;
+      const severeSeCount = unreviewedSideEffects.filter((s) => s.severity === 'Severe').length;
+      const priorityScore =
+        severeSeCount * 12 +
+        (unreviewedSideEffects.length - severeSeCount) * 6 +
+        highCount * 10 +
+        unreviewedOtcMedications.length * 5 +
+        (polypharmacy ? 3 : 0) +
+        safetyWarnings.length;
       items.push({
         patientId: pat.id,
         patientName: pat.name,
@@ -1142,6 +1172,7 @@ router.get('/safety-queue', authenticate, authorize('doctor'), async (req: Reque
         priorityScore,
         flags,
         unreviewedOtcMedications,
+        unreviewedSideEffects: unreviewedSideEffects.slice(0, 5),
         safetyWarnings: safetyWarnings.slice(0, 6),
       });
     }

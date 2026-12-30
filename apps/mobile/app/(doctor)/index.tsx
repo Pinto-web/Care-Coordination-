@@ -3,7 +3,7 @@ import { View, Text, StyleSheet, FlatList, ActivityIndicator, RefreshControl, To
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { useAuthStore } from '../../src/store/auth.store';
-import { useMyPatients, useDoctorSafetyQueue, useVerifyMedication } from '../../src/api/hooks';
+import { useMyPatients, useDoctorSafetyQueue, useVerifyMedication, useReviewSideEffect } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
 
 type Patient = {
@@ -20,6 +20,7 @@ export default function DoctorPatientsScreen() {
   const { data: patients, isLoading, refetch, isRefetching } = useMyPatients(user?.email);
   const { data: safetyQueue, refetch: refetchQueue } = useDoctorSafetyQueue(user?.role === 'doctor');
   const verifyMed = useVerifyMedication();
+  const reviewSideEffect = useReviewSideEffect();
 
   const onRefresh = async () => {
     await Promise.all([refetch(), refetchQueue()]);
@@ -31,6 +32,15 @@ export default function DoctorPatientsScreen() {
       Alert.alert('✅ Medication Verified', `${medName} marked as doctor-reviewed.`);
     } catch {
       Alert.alert('Error', 'Could not verify medication.');
+    }
+  };
+
+  const handleReviewSideEffect = async (id: string, symptom: string) => {
+    try {
+      await reviewSideEffect.mutateAsync(id);
+      Alert.alert('✅ Side Effect Reviewed', `Marked "${symptom}" as clinically reviewed.`);
+    } catch {
+      Alert.alert('Error', 'Could not mark side effect reviewed.');
     }
   };
 
@@ -58,6 +68,20 @@ export default function DoctorPatientsScreen() {
                     <View style={{ flex: 1 }}>
                       <Text style={styles.queuePatName}>{q.patientName} (@{q.patientUsername})</Text>
                       <Text style={styles.queueFlags}>{q.flags.join(' • ')}</Text>
+                      {(q.unreviewedSideEffects ?? []).map((se) => (
+                        <View key={se.id} style={styles.otcRow}>
+                          <Text style={[styles.otcLabel, se.severity === 'Severe' && { color: Colors.criticalText }]}>
+                            Side Effect: {se.symptom} ({se.severity}){se.linkedMedicationName ? ` • ${se.linkedMedicationName}` : ''}
+                          </Text>
+                          <TouchableOpacity
+                            style={[styles.verifyBtn, { backgroundColor: Colors.indigo }]}
+                            disabled={reviewSideEffect.isPending}
+                            onPress={() => { void handleReviewSideEffect(se.id, se.symptom); }}
+                          >
+                            <Text style={styles.verifyBtnText}>✓ Reviewed</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ))}
                       {q.unreviewedOtcMedications.map((m) => (
                         <View key={m.id} style={styles.otcRow}>
                           <Text style={styles.otcLabel}>OTC: {m.name} {m.dosage}</Text>

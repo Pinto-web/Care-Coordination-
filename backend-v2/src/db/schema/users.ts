@@ -42,6 +42,12 @@ export const users = pgTable('users', {
   age: integer('age'),
   weightKg: real('weight_kg'),
   egfr: real('egfr'),
+  // Phase 22 — Emergency Medical ID (ICE Card)
+  bloodGroup: text('blood_group'),
+  emergencyContactName: text('emergency_contact_name'),
+  emergencyContactPhone: text('emergency_contact_phone'),
+  emergencyContactRelation: text('emergency_contact_relation'),
+  medicalIdNotes: text('medical_id_notes'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

@@ -13,9 +13,10 @@ import {
 } from '../../shared/schemas/medication.schema';
 import { medicationRepository } from './medications.repository';
 import { parsePrescriptionLabel } from './labelParser';
+import { notificationsService } from '../notifications/notifications.service';
 import { getDb } from '../../db';
-import { medications, users } from '../../db/schema';
-import { eq } from 'drizzle-orm';
+import { caregiverAlerts, medications, sideEffectReports, users } from '../../db/schema';
+import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 
 const router = Router();
@@ -28,6 +29,13 @@ const parseLabelSchema = z.object({
 const verifyMedSchema = z.object({
   note: z.string().trim().max(300).optional(),
 });
+const reportSideEffectSchema = z.object({
+  patientUsername: z.string().trim().min(1).toLowerCase().optional(),
+  symptom: z.string().trim().min(2, 'Symptom is required').max(120),
+  severity: z.enum(['Mild', 'Moderate', 'Severe']),
+  medicationId: z.string().uuid().optional(),
+  notes: z.string().trim().max(400).optional(),
+});
 
 // GET /api/v1/medications?patientUsername=john
 router.get('/', authenticate, validate(patientQuerySchema, 'query'), async (req: Request, res: Response, next: NextFunction) => {
@@ -37,6 +45,165 @@ router.get('/', authenticate, validate(patientQuerySchema, 'query'), async (req:
     await careCircleService.assertCanAccessPatient(req.user!, targetUsername);
     const meds = await medicationsService.getMedications(targetUsername);
     res.json(meds);
+  } catch (err) { next(err); }
+});
+
+// ─── Phase 22: Medication Side-Effect Quick Reporter ─────────────────────────
+
+// GET /api/v1/medications/side-effects?patientUsername=john
+router.get('/side-effects', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins do not have access to individual patient side-effect reports.' });
+      return;
+    }
+    const { patientUsername } = req.query as { patientUsername?: string };
+    const target = (patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(sideEffectReports)
+      .where(eq(sideEffectReports.patientUsername, target))
+      .orderBy(desc(sideEffectReports.createdAt))
+      .limit(30);
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/medications/side-effects — 2-tap side-effect log with automatic 14-day recent-med correlation
+router.post('/side-effects', authenticate, validate(reportSideEffectSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins cannot submit individual clinical side-effect reports.' });
+      return;
+    }
+    const body = req.body as z.infer<typeof reportSideEffectSchema>;
+    const target = (body.patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+    let linkedMedicationId: string | null = null;
+    let linkedMedicationName: string | null = null;
+    let isRecentMedChange = false;
+
+    if (body.medicationId) {
+      const [med] = await db
+        .select()
+        .from(medications)
+        .where(and(eq(medications.id, body.medicationId), eq(medications.patientUsername, target)))
+        .limit(1);
+      if (med) {
+        linkedMedicationId = med.id;
+        linkedMedicationName = `${med.name} ${med.dosage}`.trim();
+        isRecentMedChange = med.createdAt >= fourteenDaysAgo || med.updatedAt >= fourteenDaysAgo;
+      }
+    } else {
+      // Auto-correlate with the most recently added/updated active medication within last 14 days
+      const activeMeds = await db
+        .select()
+        .from(medications)
+        .where(and(eq(medications.patientUsername, target), eq(medications.active, true)))
+        .orderBy(desc(medications.updatedAt))
+        .limit(5);
+      const recent = activeMeds.find((m) => m.createdAt >= fourteenDaysAgo || m.updatedAt >= fourteenDaysAgo);
+      if (recent) {
+        linkedMedicationId = recent.id;
+        linkedMedicationName = `${recent.name} ${recent.dosage}`.trim();
+        isRecentMedChange = true;
+      }
+    }
+
+    const [report] = await db
+      .insert(sideEffectReports)
+      .values({
+        patientUsername: target,
+        reportedByUserId: req.user!.userId,
+        reportedByRole: req.user!.role,
+        symptom: body.symptom,
+        severity: body.severity,
+        linkedMedicationId,
+        linkedMedicationName,
+        isRecentMedChange,
+        notes: body.notes ?? null,
+      })
+      .returning();
+
+    await recordClinicalEvent(
+      target,
+      'SIDE_EFFECT_REPORTED',
+      { role: req.user!.role, id: req.user!.userId },
+      {
+        reportId: report!.id,
+        symptom: body.symptom,
+        severity: body.severity,
+        linkedMedicationName,
+        isRecentMedChange,
+      },
+    );
+
+    // Severe side effects immediately raise a HIGH alert to caregivers & assigned doctor
+    let alert = null;
+    if (body.severity === 'Severe') {
+      const medClause = linkedMedicationName ? ` (possibly linked to ${linkedMedicationName})` : '';
+      const title = `Severe side effect reported: ${body.symptom}`;
+      const message = `${target} reported severe ${body.symptom}${medClause}.${body.notes ? ` Note: ${body.notes}` : ''} Please check on patient and review regimen.`;
+      const [insertedAlert] = await db
+        .insert(caregiverAlerts)
+        .values({
+          patientUsername: target,
+          title,
+          message,
+          severity: 'HIGH',
+          alertStrategy: 'SEND',
+          triggerType: 'WELLNESS_SYMPTOM_ALERT',
+          medicationName: linkedMedicationName,
+          elderlyName: target,
+          mlConfidence: 1.0,
+          mlReasoning: 'Deterministic clinical rule engine: severe medication side effect always sends immediately (ML bypassed).',
+        })
+        .returning();
+      alert = insertedAlert ?? null;
+      const { caregivers, doctors } = await notificationsService.recipientsForPatient(target);
+      await notificationsService.sendToUsers(caregivers, { title, body: message, channel: 'caregiver', alertId: alert?.id, data: { patient: target, severity: 'HIGH' } });
+      await notificationsService.sendToUsers(doctors, { title, body: message, channel: 'clinical', alertId: alert?.id, data: { patient: target, severity: 'HIGH' } });
+    }
+
+    res.status(201).json({ success: true, report, alert });
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/medications/side-effects/:id/review — Doctor marks a side-effect report reviewed
+router.post('/side-effects/:id/review', authenticate, authorize('doctor'), validateUuidParam(), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const [existing] = await db
+      .select()
+      .from(sideEffectReports)
+      .where(eq(sideEffectReports.id, req.params['id'] as string))
+      .limit(1);
+    if (!existing) { res.status(404).json({ error: 'Side-effect report not found.' }); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, existing.patientUsername);
+
+    const [doc] = await db.select({ name: users.name }).from(users).where(eq(users.id, req.user!.userId)).limit(1);
+    const reviewer = doc?.name ? `Dr. ${doc.name}` : req.user!.email;
+
+    const [updated] = await db
+      .update(sideEffectReports)
+      .set({ reviewedByDoctor: reviewer, reviewedAt: new Date() })
+      .where(eq(sideEffectReports.id, existing.id))
+      .returning();
+
+    await recordClinicalEvent(
+      existing.patientUsername,
+      'SIDE_EFFECT_REVIEWED',
+      { role: req.user!.role, id: req.user!.userId },
+      { reportId: existing.id, symptom: existing.symptom, reviewer },
+    );
+    await recordAuditLog({ action: 'SIDE_EFFECT_REVIEWED', resourceType: 'side_effect_report', resourceId: existing.id, req });
+    res.json({ success: true, report: updated });
   } catch (err) { next(err); }
 });
 

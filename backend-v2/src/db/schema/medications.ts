@@ -1,5 +1,6 @@
 import { pgTable, uuid, text, timestamp, pgEnum, boolean, integer, index, uniqueIndex } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import { users } from './users';
 
 // ─── Enums ───────────────────────────────────────────────────────────────────
 
@@ -131,3 +132,26 @@ export const drugCatalogCache = pgTable('drug_catalog_cache', {
 
 export type DrugCatalogEntry = typeof drugCatalogCache.$inferSelect;
 export type NewDrugCatalogEntry = typeof drugCatalogCache.$inferInsert;
+
+// ─── Side-Effect Reports (Phase 22 — 2-Tap Pharmacovigilance) ────────────────
+
+export const sideEffectReports = pgTable('side_effect_reports', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  patientUsername: text('patient_username').notNull(),
+  reportedByUserId: uuid('reported_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  reportedByRole: text('reported_by_role').notNull(),
+  symptom: text('symptom').notNull(),
+  severity: text('severity').notNull(), // 'Mild' | 'Moderate' | 'Severe'
+  linkedMedicationId: uuid('linked_medication_id').references(() => medications.id, { onDelete: 'set null' }),
+  linkedMedicationName: text('linked_medication_name'),
+  isRecentMedChange: boolean('is_recent_med_change').default(false).notNull(),
+  notes: text('notes'),
+  reviewedByDoctor: text('reviewed_by_doctor'),
+  reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  patientCreatedIdx: index('side_effect_reports_patient_created_idx').on(t.patientUsername, t.createdAt),
+}));
+
+export type SideEffectReport = typeof sideEffectReports.$inferSelect;
+export type NewSideEffectReport = typeof sideEffectReports.$inferInsert;

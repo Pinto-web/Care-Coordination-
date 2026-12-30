@@ -9,6 +9,7 @@ import { ThemeToggleCard } from '../../src/components/ThemeToggle';
 import { ChangePasswordCard } from '../../src/components/ChangePasswordCard';
 import { RecordsSection } from '../../src/components/RecordsSection';
 import { AllergiesSection } from '../../src/components/AllergiesSection';
+import { MedicalIdCard } from '../../src/components/MedicalIdCard';
 
 type HospitalItem = { id: string; name: string; city?: string };
 type DoctorItem = { id: string; name: string; email: string; specialization?: string; hospital?: string };
@@ -93,6 +94,9 @@ export default function PatientProfileScreen() {
           <InfoRow label="Assigned Doctor" value={profile?.assignedDoctorName ? `Dr. ${profile.assignedDoctorName}` : 'None assigned'} />
           <InfoRow label={t('timezoneTitle')} value={profile?.timezone ?? 'Asia/Kolkata'} />
         </View>
+
+        {/* Phase 22 — Emergency Medical ID (ICE Card) */}
+        {profile?.patientUsername ? <MedicalIdCard patientUsername={profile.patientUsername} editable /> : null}
 
         {/* Appearance (Light / Dark / System) */}
         <ThemeToggleCard />

@@ -1125,6 +1125,14 @@ export interface DoctorSafetyQueueItem {
     prescribedByDoctor: string;
     createdAt: string;
   }>;
+  unreviewedSideEffects?: Array<{
+    id: string;
+    symptom: string;
+    severity: 'Mild' | 'Moderate' | 'Severe';
+    linkedMedicationName?: string | null;
+    isRecentMedChange: boolean;
+    createdAt: string;
+  }>;
   safetyWarnings: Array<{
     medicationId: string;
     medicationName: string;
@@ -1179,6 +1187,107 @@ export const useParseMedicationLabel = () =>
     mutationFn: (data: { patientUsername: string; labelText: string }) =>
       api.post<ParseLabelResponse>('/medications/parse-label', data).then(r => r.data),
   });
+
+// ─── Phase 22: Emergency Medical ID & Side-Effect Quick Reporter ─────────────
+
+export interface MedicalIdResponse {
+  patient: {
+    name: string;
+    patientUsername: string | null;
+    phone: string | null;
+    hospital: string | null;
+    assignedDoctorName: string | null;
+    age: number | null;
+    weightKg: number | null;
+    egfr: number | null;
+    bloodGroup: string | null;
+    emergencyContactName: string | null;
+    emergencyContactPhone: string | null;
+    emergencyContactRelation: string | null;
+    medicalIdNotes: string | null;
+  };
+  allergies: Array<{ id: string; allergen: string; reaction: string | null; severity: string | null }>;
+  conditions: Array<{ id: string; diseaseName: string; severity: string | null }>;
+  criticalMedications: Array<{ id: string; name: string; dosage: string; criticality: string | null; category: string | null }>;
+  activeMedicationsCount: number;
+}
+
+export const useMedicalId = (patientUsername?: string) =>
+  useQuery<MedicalIdResponse>({
+    queryKey: ['medical-id', patientUsername],
+    queryFn: () => api.get('/records/medical-id', { params: { patientUsername } }).then(r => r.data),
+    enabled: !!patientUsername,
+  });
+
+export const useUpdateMedicalId = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (data: {
+      patientUsername?: string;
+      bloodGroup?: string | null;
+      emergencyContactName?: string | null;
+      emergencyContactPhone?: string | null;
+      emergencyContactRelation?: string | null;
+      medicalIdNotes?: string | null;
+    }) => api.patch('/records/medical-id', data).then(r => r.data),
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ['medical-id', vars.patientUsername] });
+      qc.invalidateQueries({ queryKey: ['medical-id'] });
+    },
+  });
+};
+
+export interface SideEffectReportItem {
+  id: string;
+  patientUsername: string;
+  reportedByRole: string;
+  symptom: string;
+  severity: 'Mild' | 'Moderate' | 'Severe';
+  linkedMedicationId?: string | null;
+  linkedMedicationName?: string | null;
+  isRecentMedChange: boolean;
+  notes?: string | null;
+  reviewedByDoctor?: string | null;
+  reviewedAt?: string | null;
+  createdAt: string;
+}
+
+export const useSideEffects = (patientUsername?: string) =>
+  useQuery<SideEffectReportItem[]>({
+    queryKey: ['side-effects', patientUsername],
+    queryFn: () => api.get('/medications/side-effects', { params: { patientUsername } }).then(r => r.data),
+    enabled: !!patientUsername,
+  });
+
+export const useReportSideEffect = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (data: {
+      patientUsername?: string;
+      symptom: string;
+      severity: 'Mild' | 'Moderate' | 'Severe';
+      medicationId?: string;
+      notes?: string;
+    }) => api.post('/medications/side-effects', data).then(r => r.data),
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ['side-effects', vars.patientUsername] });
+      qc.invalidateQueries({ queryKey: ['side-effects'] });
+      qc.invalidateQueries({ queryKey: ['doctor-safety-queue'] });
+      qc.invalidateQueries({ queryKey: ['caregiver-alerts'] });
+    },
+  });
+};
+
+export const useReviewSideEffect = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.post(`/medications/side-effects/${encodeURIComponent(id)}/review`).then(r => r.data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['doctor-safety-queue'] });
+      qc.invalidateQueries({ queryKey: ['side-effects'] });
+    },
+  });
+};
 
 export const useChangePassword = () =>
   useMutation({

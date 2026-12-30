@@ -11,6 +11,7 @@ import { RecordsSection } from '../../../src/components/RecordsSection';
 import { AllergiesSection } from '../../../src/components/AllergiesSection';
 import { VitalsTrendsCard } from '../../../src/components/VitalsTrendsCard';
 import { VisitSummaryButton } from '../../../src/components/VisitSummaryButton';
+import { MedicalIdCard } from '../../../src/components/MedicalIdCard';
 import { CLINICAL_EVENT_LABELS } from '../../../src/utils/eventLabels';
 import { extractApiError } from '../../../src/utils/errors';
 
@@ -168,8 +169,9 @@ export default function DoctorPatientDossierScreen() {
           <StatBox label="Risk Score" value={String(risk?.riskScore ?? 12)} color={riskPalette.text} />
         </View>
 
-        {/* Printable / Shareable Visit Summary Sheet + Multi-Metric Vitals & Adherence Trends (Phase 20) */}
+        {/* Printable / Shareable Visit Summary Sheet, Emergency Medical ID + Vitals Trends (Phase 20–22) */}
         {username ? <VisitSummaryButton patientUsername={username} /> : null}
+        {username ? <MedicalIdCard patientUsername={username} editable /> : null}
         {username ? <VitalsTrendsCard patientUsername={username} /> : null}
 
         {/* 7-Day Trend Chart */}

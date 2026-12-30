@@ -9,6 +9,7 @@ import { useT } from '../../src/i18n';
 import { speakMedicationReminder, speakText } from '../../src/utils/speech';
 import SyncStatus from '../../src/components/SyncStatus';
 import BottleScannerModal from '../../src/components/BottleScannerModal';
+import { SideEffectSection } from '../../src/components/SideEffectModal';
 
 interface MedSlot {
   slot: string;
@@ -154,6 +155,7 @@ export default function PatientMedicationsScreen() {
         showsVerticalScrollIndicator={false}
       >
         <SyncStatus />
+        {pUsername ? <SideEffectSection patientUsername={pUsername} /> : null}
         {!meds || meds.length === 0 ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyEmoji}>💊</Text>
