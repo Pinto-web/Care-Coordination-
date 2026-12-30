@@ -8,6 +8,7 @@ import {
 } from '../../db/schema';
 import { eq, and, ilike, inArray, gte, desc, sql, isNull } from 'drizzle-orm';
 import { randomInt } from 'crypto';
+import { evaluateMedicationSafety } from '@medcare/care-engine';
 import { authenticate, authorize } from '../../middleware/auth';
 import { careCircleService } from '../care-circle/care-circle.service';
 import { recordClinicalEvent } from '../coordinator/coordinator.service';
@@ -989,6 +990,164 @@ router.get('/patients-directory', authenticate, authorize('hospital_admin'), asy
       ...p,
       caregiverCount: linkCounts.get(p.id) ?? 0,
     })));
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/hospital/safety-queue — Phase 21 Doctor Medication-Review & Deprescribing Queue
+router.get('/safety-queue', authenticate, authorize('doctor'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const docEmail = req.user!.email.toLowerCase();
+    const [docUser] = await db.select({ name: users.name }).from(users).where(eq(users.id, req.user!.userId)).limit(1);
+    const docNameLower = (docUser?.name ?? '').toLowerCase();
+
+    const [allPatients, assignments] = await Promise.all([
+      db
+        .select({
+          id: users.id,
+          name: users.name,
+          patientUsername: users.patientUsername,
+          assignedDoctorEmail: users.assignedDoctorEmail,
+          assignedDoctorName: users.assignedDoctorName,
+          age: users.age,
+          weightKg: users.weightKg,
+          egfr: users.egfr,
+        })
+        .from(users)
+        .where(eq(users.role, 'patient')),
+      db
+        .select({ patientId: patientDoctorAssignments.patientId })
+        .from(patientDoctorAssignments)
+        .where(sql`lower(${patientDoctorAssignments.doctorEmail}) = ${docEmail}`),
+    ]);
+
+    const assignedIds = new Set(assignments.map((a) => a.patientId));
+    const myPatients = allPatients.filter(
+      (p) =>
+        p.patientUsername &&
+        (assignedIds.has(p.id) ||
+          (p.assignedDoctorEmail ?? '').toLowerCase() === docEmail ||
+          (docNameLower && (p.assignedDoctorName ?? '').toLowerCase() === docNameLower)),
+    );
+
+    if (myPatients.length === 0) {
+      res.json({ totalFlagged: 0, items: [] });
+      return;
+    }
+
+    const usernames = myPatients.map((p) => p.patientUsername!.toLowerCase());
+    const patientIds = myPatients.map((p) => p.id);
+
+    const [allMeds, allDiseases, allAllergies] = await Promise.all([
+      db
+        .select()
+        .from(medications)
+        .where(and(inArray(medications.patientUsername, usernames), eq(medications.active, true))),
+      db.select().from(patientDiseases).where(inArray(patientDiseases.patientId, patientIds)),
+      db.select().from(patientAllergies).where(inArray(patientAllergies.patientId, patientIds)),
+    ]);
+
+    const medIds = allMeds.map((m) => m.id);
+    const allSlots = medIds.length > 0
+      ? await db.select().from(medicationTimeSlots).where(inArray(medicationTimeSlots.medicationId, medIds))
+      : [];
+    const slotsByMed = new Map<string, Array<{ slot: 'Morning' | 'Afternoon' | 'Evening' | 'Night'; time: string }>>();
+    for (const s of allSlots) {
+      const list = slotsByMed.get(s.medicationId) ?? [];
+      list.push({ slot: s.slot, time: s.time });
+      slotsByMed.set(s.medicationId, list);
+    }
+
+    const items = [];
+    for (const pat of myPatients) {
+      const uname = pat.patientUsername!.toLowerCase();
+      const patMeds = allMeds.filter((m) => m.patientUsername.toLowerCase() === uname);
+      if (patMeds.length === 0) continue;
+
+      const patDiseases = allDiseases
+        .filter((d) => d.patientId === pat.id)
+        .map((d) => ({ diseaseName: d.diseaseName, severity: d.severity }));
+      const patAllergies = allAllergies
+        .filter((a) => a.patientId === pat.id)
+        .map((a) => ({ allergen: a.allergen, reaction: a.reaction, severity: a.severity }));
+      const clinicalProfile = { age: pat.age ?? null, weightKg: pat.weightKg ?? null, egfr: pat.egfr ?? null };
+
+      const unreviewedOtcMedications = patMeds
+        .filter((m) => /caregiver|otc/i.test(m.prescribedByDoctor) && !m.doctorReviewedAt)
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          dosage: m.dosage,
+          prescribedByDoctor: m.prescribedByDoctor,
+          createdAt: m.createdAt,
+        }));
+
+      const polypharmacy = patMeds.length >= 5;
+
+      // Deduplicated safety scan across the patient's active regimen (Beers / renal / interactions / allergies)
+      const seenWarningKey = new Set<string>();
+      const safetyWarnings: Array<{ medicationId: string; medicationName: string; type: string; severity: string; summary: string }> = [];
+
+      for (let i = 0; i < patMeds.length; i++) {
+        const cand = patMeds[i]!;
+        if (cand.doctorReviewedAt) continue; // already reviewed & approved by doctor
+        const others = patMeds
+          .filter((_, idx) => idx !== i)
+          .map((m) => ({
+            name: m.name,
+            dosage: m.dosage,
+            timeSlots: slotsByMed.get(m.id) ?? [],
+          }));
+        const resSafety = evaluateMedicationSafety({
+          candidateDrug: cand.name,
+          candidateDosage: cand.dosage,
+          candidateTimeSlots: slotsByMed.get(cand.id) ?? [],
+          activeMedications: others,
+          diseases: patDiseases,
+          allergies: patAllergies,
+          clinicalProfile,
+        });
+        for (const w of resSafety.warnings) {
+          const key = `${w.type}:${w.summary}`;
+          if (seenWarningKey.has(key)) continue;
+          seenWarningKey.add(key);
+          safetyWarnings.push({
+            medicationId: cand.id,
+            medicationName: cand.name,
+            type: w.type,
+            severity: w.severity,
+            summary: w.summary,
+          });
+        }
+      }
+
+      const flags: string[] = [];
+      if (unreviewedOtcMedications.length > 0) flags.push(`${unreviewedOtcMedications.length} unreviewed OTC`);
+      if (polypharmacy) flags.push(`Polypharmacy (${patMeds.length} active meds)`);
+      const highCount = safetyWarnings.filter((w) => w.severity === 'HIGH').length;
+      if (highCount > 0) flags.push(`${highCount} HIGH safety alert${highCount > 1 ? 's' : ''}`);
+      else if (safetyWarnings.length > 0) flags.push(`${safetyWarnings.length} safety caution${safetyWarnings.length > 1 ? 's' : ''}`);
+
+      if (flags.length === 0) continue;
+
+      const priorityScore = highCount * 10 + unreviewedOtcMedications.length * 5 + (polypharmacy ? 3 : 0) + safetyWarnings.length;
+      items.push({
+        patientId: pat.id,
+        patientName: pat.name,
+        patientUsername: uname,
+        age: pat.age,
+        egfr: pat.egfr,
+        activeMedicationCount: patMeds.length,
+        polypharmacy,
+        priorityScore,
+        flags,
+        unreviewedOtcMedications,
+        safetyWarnings: safetyWarnings.slice(0, 6),
+      });
+    }
+
+    items.sort((a, b) => b.priorityScore - a.priorityScore);
+    res.json({ totalFlagged: items.length, items });
   } catch (err) { next(err); }
 });
 

@@ -6,7 +6,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   useCaregiverAlerts, useAcknowledgeAlert, useResolveAlert,
-  useSubmitAlertFeedback, type FeedbackLabel,
+  useSubmitAlertFeedback, useClaimAlert, type FeedbackLabel,
 } from '../../src/api/hooks';
 import { useCaregiverStore } from '../../src/store/caregiver.store';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
@@ -28,6 +28,10 @@ type AlertItem = {
   mlConfidence?: number | null;
   mlReasoning?: string | null;
   mlTopFactorsJson?: string | null;
+  claimedByName?: string | null;
+  claimedAt?: string | null;
+  handoffNote?: string | null;
+  escalationTier?: number;
   createdAt: string;
   caregiverAction?: string;
 };
@@ -59,6 +63,16 @@ export default function CaregiverAlertsScreen() {
   const acknowledgeMutation = useAcknowledgeAlert();
   const resolveMutation = useResolveAlert();
   const feedbackMutation = useSubmitAlertFeedback();
+  const claimMutation = useClaimAlert();
+
+  const handleClaim = async (alertId: string) => {
+    try {
+      await claimMutation.mutateAsync({ id: alertId });
+      Alert.alert('✋ Alert Claimed', 'Other family caregivers can now see you are handling this alert.');
+    } catch {
+      Alert.alert('Error', 'Could not claim alert.');
+    }
+  };
 
   // Modal state for resolving with 1-tap feedback OR rating an already-resolved alert
   const [modalTarget, setModalTarget] = useState<{ item: AlertItem; mode: 'resolve' | 'feedback' } | null>(null);
@@ -152,8 +166,20 @@ export default function CaregiverAlertsScreen() {
                           </Text>
                         </View>
                       )}
+                      {(item.escalationTier ?? 0) > 0 && !isResolved && (
+                        <View style={[styles.digestPill, { backgroundColor: Colors.criticalBg }]}>
+                          <Text style={[styles.digestPillText, { color: Colors.criticalText }]}>
+                            ⚡ Escalated T{item.escalationTier}
+                          </Text>
+                        </View>
+                      )}
                     </View>
                     <Text style={styles.alertTitle}>{item.title}</Text>
+                    {item.claimedByName && !isResolved && (
+                      <Text style={[styles.alertMeta, { color: Colors.indigoDark, fontWeight: '700', marginTop: 2 }]}>
+                        ✋ Claimed by {item.claimedByName}{item.handoffNote ? ` — ${item.handoffNote}` : ''}
+                      </Text>
+                    )}
                   </View>
                   {isResolved ? (
                     <View style={styles.resolvedBadge}><Text style={styles.resolvedBadgeText}>✓ RESOLVED</Text></View>
@@ -172,6 +198,17 @@ export default function CaregiverAlertsScreen() {
 
                 {!isResolved && item.triggerType !== 'SOS' && (
                   <View style={styles.btnRow}>
+                    {!item.claimedByName && (
+                      <TouchableOpacity
+                        style={[styles.ackBtn, { backgroundColor: Colors.teal }, claimMutation.isPending && styles.btnDisabled]}
+                        onPress={() => { void handleClaim(item.id); }}
+                        disabled={claimMutation.isPending}
+                        accessibilityRole="button"
+                        accessibilityLabel="Claim alert"
+                      >
+                        <Text style={styles.ackBtnText}>✋ I've Got This</Text>
+                      </TouchableOpacity>
+                    )}
                     {!item.acknowledged && (
                       <TouchableOpacity
                         style={[styles.ackBtn, acknowledgeMutation.isPending && styles.btnDisabled]}

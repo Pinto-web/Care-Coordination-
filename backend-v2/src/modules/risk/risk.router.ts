@@ -40,6 +40,21 @@ router.get('/trends', authenticate, async (req: Request, res: Response, next: Ne
   } catch (err) { next(err); }
 });
 
+// GET /api/v1/risk/forecast?patientUsername=john — Phase 21 proactive refill run-out & 48h adherence risk
+router.get('/forecast', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins do not have access to individual patient clinical forecasts.' });
+      return;
+    }
+    const { patientUsername } = req.query as { patientUsername?: string };
+    const target = patientUsername || req.user!.patientUsername || '';
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+    const result = await riskService.getForecast(target);
+    res.json(result);
+  } catch (err) { next(err); }
+});
+
 // POST /api/v1/risk/simulate-missed-event (dev/test only — disabled in production)
 router.post('/simulate-missed-event', authenticate, validate(simulateMissedSchema), async (req: Request, res: Response, next: NextFunction) => {
   try {

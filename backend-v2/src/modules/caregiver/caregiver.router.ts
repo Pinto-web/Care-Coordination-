@@ -1,10 +1,11 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { getDb } from '../../db';
 import {
-  caregiverAlerts, alertFeedback, users, adherenceLogs,
+  caregiverAlerts, alertFeedback, careHandoffs, users, adherenceLogs,
   wellnessCheckins, riskAssessments, clinicalEvents,
 } from '../../db/schema';
 import { eq, and, desc } from 'drizzle-orm';
+import { z } from 'zod';
 import { careCircleService } from '../care-circle/care-circle.service';
 import { recordClinicalEvent } from '../coordinator/coordinator.service';
 import { authenticate, authorize } from '../../middleware/auth';
@@ -83,6 +84,109 @@ router.get('/alerts', authenticate, async (req: Request, res: Response, next: Ne
       .where(eq(caregiverAlerts.patientUsername, patientUsername.trim().toLowerCase()))
       .orderBy(desc(caregiverAlerts.createdAt));
     res.json(alerts);
+  } catch (err) { next(err); }
+});
+
+const claimAlertSchema = z.object({
+  note: z.string().trim().max(300).optional(),
+});
+
+const createHandoffSchema = z.object({
+  patientUsername: z.string().trim().min(1).toLowerCase(),
+  message: z.string().trim().min(2, 'Handoff message is required').max(500),
+});
+
+// POST /api/v1/caregiver/alerts/:id/claim — Phase 21: Caregiver claims an alert ("I've got this")
+router.post('/alerts/:id/claim', authenticate, authorize('caregiver', 'doctor', 'hospital_admin'), validateUuidParam(), validate(claimAlertSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    const [target] = await db.select().from(caregiverAlerts).where(eq(caregiverAlerts.id, req.params['id'] as string)).limit(1);
+    if (!target) { res.status(404).json({ error: 'Alert not found.' }); return; }
+    if (target.resolvedAt) { res.status(400).json({ error: 'Cannot claim an already-resolved alert.' }); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, target.patientUsername);
+
+    const [actor] = await db.select({ name: users.name }).from(users).where(eq(users.id, req.user!.userId)).limit(1);
+    const claimerName = actor?.name ?? req.user!.email;
+    const handoffNote = (req.body.note as string | undefined)?.trim() || `${claimerName} is handling this alert`;
+
+    const [alert] = await db
+      .update(caregiverAlerts)
+      .set({
+        claimedByUserId: req.user!.userId,
+        claimedByName: claimerName,
+        claimedAt: new Date(),
+        handoffNote,
+      })
+      .where(eq(caregiverAlerts.id, target.id))
+      .returning();
+
+    await recordClinicalEvent(
+      target.patientUsername,
+      'ALERT_CLAIMED',
+      { role: req.user!.role, id: req.user!.userId },
+      { alertId: target.id, claimedByName: claimerName, handoffNote },
+    );
+
+    res.json({ success: true, alert });
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/caregiver/handoffs?patientUsername=john — Phase 21 shared Care Circle handoff log
+router.get('/handoffs', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins do not have access to individual Care Circle handoff logs.' });
+      return;
+    }
+    const { patientUsername } = req.query as { patientUsername?: string };
+    const target = (patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    if (!target) { res.json([]); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(careHandoffs)
+      .where(eq(careHandoffs.patientUsername, target))
+      .orderBy(desc(careHandoffs.createdAt))
+      .limit(30);
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/caregiver/handoffs — Phase 21 post a shared shift/care handoff note
+router.post('/handoffs', authenticate, validate(createHandoffSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins cannot post to individual Care Circle handoff logs.' });
+      return;
+    }
+    const { patientUsername, message } = req.body as { patientUsername: string; message: string };
+    await careCircleService.assertCanAccessPatient(req.user!, patientUsername);
+
+    const db = getDb();
+    const [actor] = await db.select({ name: users.name }).from(users).where(eq(users.id, req.user!.userId)).limit(1);
+    const authorName = actor?.name ?? req.user!.email;
+
+    const [handoff] = await db
+      .insert(careHandoffs)
+      .values({
+        patientUsername,
+        authorUserId: req.user!.userId,
+        authorName,
+        authorRole: req.user!.role,
+        message,
+      })
+      .returning();
+
+    await recordClinicalEvent(
+      patientUsername,
+      'CARE_HANDOFF_POSTED',
+      { role: req.user!.role, id: req.user!.userId },
+      { handoffId: handoff!.id, authorName },
+    );
+
+    res.status(201).json({ success: true, handoff });
   } catch (err) { next(err); }
 });
 

@@ -83,6 +83,12 @@ export const caregiverAlerts = pgTable('caregiver_alerts', {
   mlConfidence: real('ml_confidence'),
   mlReasoning: text('ml_reasoning'),
   mlTopFactorsJson: text('ml_top_factors_json'),
+  // Phase 21 — Caregiver alert claiming ("I've got this") & escalation ladder
+  claimedByUserId: uuid('claimed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  claimedByName: text('claimed_by_name'),
+  claimedAt: timestamp('claimed_at', { withTimezone: true }),
+  handoffNote: text('handoff_note'),
+  escalationTier: integer('escalation_tier').default(0).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   openConcernUidx: uniqueIndex('caregiver_alerts_open_concern_uidx')
@@ -110,6 +116,20 @@ export const alertFeedback = pgTable('alert_feedback', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   patientCreatedIdx: index('alert_feedback_patient_created_idx').on(t.patientUsername, t.createdAt),
+}));
+
+// ─── Care Circle Handoffs (Phase 21 shared shift notes) ───────────────────────
+
+export const careHandoffs = pgTable('care_handoffs', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  patientUsername: text('patient_username').notNull(),
+  authorUserId: uuid('author_user_id').references(() => users.id, { onDelete: 'set null' }),
+  authorName: text('author_name').notNull(),
+  authorRole: text('author_role').notNull(),
+  message: text('message').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  patientCreatedIdx: index('care_handoffs_patient_created_idx').on(t.patientUsername, t.createdAt),
 }));
 
 // ─── Push Tokens (Expo) ───────────────────────────────────────────────────────

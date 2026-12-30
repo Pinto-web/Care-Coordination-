@@ -330,3 +330,41 @@ def test_retrain_atomic_persist_and_true_context_features(tmp_path, monkeypatch)
         assert list(tmp_path.glob("*.tmp")) == []
     finally:
         ml_main._MODEL_ARTIFACT = original_artifact
+
+
+def test_forecast_adherence_distinguishes_stable_vs_high_risk():
+    stable = client.post("/v1/forecast-adherence", json={
+        "patientUsername": "john",
+        "adherenceRate7Day": 95.0,
+        "adherenceDelta": 2.0,
+        "missedDosesLast72h": 0,
+        "recentPainLevel": 1.0,
+        "poorSleepDays7d": 0,
+        "poorMoodDays7d": 0,
+        "isWeekend": False,
+        "activeMedicationCount": 2,
+        "minDaysUntilRefill": 18,
+    })
+    assert stable.status_code == 200
+    sdata = stable.json()
+    assert sdata["risk_level"] == "LOW"
+    assert sdata["risk_probability"] < 0.35
+
+    high = client.post("/v1/forecast-adherence", json={
+        "patientUsername": "john",
+        "adherenceRate7Day": 52.0,
+        "adherenceDelta": -24.0,
+        "missedDosesLast72h": 4,
+        "recentPainLevel": 8.0,
+        "poorSleepDays7d": 3,
+        "poorMoodDays7d": 2,
+        "isWeekend": True,
+        "activeMedicationCount": 6,
+        "minDaysUntilRefill": 1,
+    })
+    assert high.status_code == 200
+    hdata = high.json()
+    assert hdata["risk_level"] == "HIGH"
+    assert hdata["risk_probability"] >= 0.65
+    assert len(hdata["top_drivers"]) == 3
+

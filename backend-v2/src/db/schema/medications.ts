@@ -59,6 +59,8 @@ export const medications = pgTable('medications', {
   color: text('color').default('#0D9488'),
   shape: text('shape').default('Round Pill'),
   overrideReason: text('override_reason'),
+  doctorReviewedAt: timestamp('doctor_reviewed_at', { withTimezone: true }),
+  doctorReviewedBy: text('doctor_reviewed_by'),
   active: boolean('active').default(true).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

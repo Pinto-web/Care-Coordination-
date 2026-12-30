@@ -4,9 +4,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuthStore } from '../../src/store/auth.store';
 import {
   useAddMedication, useCheckInteractions,
-  type DrugInteractionWarning, type InteractionWarningType,
+  type DrugInteractionWarning, type InteractionWarningType, type ParseLabelResponse,
 } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
+import { LabelParserModal } from '../../src/components/LabelParserModal';
 
 const SLOTS = ['Morning', 'Afternoon', 'Evening', 'Night'] as const;
 const SLOT_TIMES: Record<string, string> = { Morning: '08:00 AM', Afternoon: '01:00 PM', Evening: '06:00 PM', Night: '10:00 PM' };
@@ -42,6 +43,19 @@ export default function PrescribeScreen() {
   const [resolvedIngredients, setResolvedIngredients] = useState<string[]>([]);
   const [requiresOverrideReason, setRequiresOverrideReason] = useState(false);
   const [overrideReason, setOverrideReason] = useState('');
+  const [parserOpen, setParserOpen] = useState(false);
+
+  const applyParsedLabel = (res: ParseLabelResponse) => {
+    if (res.parsed.medicationName) setName(res.parsed.medicationName);
+    if (res.parsed.dosage) setDosage(res.parsed.dosage);
+    if (res.parsed.timeSlots.length > 0) setSelectedSlots(res.parsed.timeSlots.map((t) => t.slot));
+    if (res.parsed.mealRelation) setMealRelation(res.parsed.mealRelation);
+    if (res.safety) {
+      setWarnings(res.safety.warnings ?? []);
+      setResolvedIngredients(res.safety.normalizedDrug?.genericIngredients ?? []);
+      setRequiresOverrideReason(Boolean(res.safety.hasHighSeverity));
+    }
+  };
 
   const clearSafetyState = () => {
     setWarnings([]);
@@ -153,6 +167,29 @@ export default function PrescribeScreen() {
         <Text style={styles.sub}>Add a prescription for a patient</Text>
       </View>
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+        <TouchableOpacity
+          style={{
+            backgroundColor: Colors.indigoLight,
+            borderWidth: 1,
+            borderColor: Colors.indigo,
+            borderRadius: Radius.md,
+            paddingVertical: 10,
+            paddingHorizontal: Spacing.md,
+            alignItems: 'center',
+            marginBottom: Spacing.md,
+          }}
+          onPress={() => setParserOpen(true)}
+        >
+          <Text style={{ color: Colors.indigoDark, fontWeight: '800', fontSize: FontSize.xs }}>
+            📷 Smart Prescription Label Parser (OCR / Paste)
+          </Text>
+        </TouchableOpacity>
+        <LabelParserModal
+          visible={parserOpen}
+          patientUsername={patientUsername}
+          onClose={() => setParserOpen(false)}
+          onApply={applyParsedLabel}
+        />
 
         {[
           { label: 'Patient Username *', value: patientUsername, setter: (v: string) => { setPatientUsername(v); clearSafetyState(); }, placeholder: 'e.g. john doe', lower: true },

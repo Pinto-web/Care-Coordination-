@@ -139,6 +139,28 @@ class RetrainRequest(BaseModel):
     persist: bool = True
 
 
+class AdherenceForecastRequest(BaseModel):
+    patientUsername: str
+    adherenceRate7Day: float = Field(default=100.0, ge=0.0, le=100.0)
+    adherenceDelta: float = Field(default=0.0, ge=-100.0, le=100.0)
+    missedDosesLast72h: int = Field(default=0, ge=0, le=30)
+    recentPainLevel: float = Field(default=0.0, ge=0.0, le=10.0)
+    poorSleepDays7d: int = Field(default=0, ge=0, le=7)
+    poorMoodDays7d: int = Field(default=0, ge=0, le=7)
+    isWeekend: bool = False
+    activeMedicationCount: int = Field(default=1, ge=0, le=30)
+    minDaysUntilRefill: Optional[int] = Field(default=None, ge=0, le=365)
+
+
+class AdherenceForecastResponse(BaseModel):
+    risk_probability: float
+    risk_level: Literal["LOW", "MODERATE", "HIGH"]
+    horizon_hours: int = 48
+    model_version: str = "v3-adherence-forecast-logit"
+    top_drivers: List[Dict[str, Any]] = Field(default_factory=list)
+    recommended_action: str
+
+
 # ─── Telemetry Helpers ────────────────────────────────────────────────────────
 
 def _is_out_of_range(req: AlertPrioritizationRequest) -> bool:
@@ -429,6 +451,81 @@ def prioritize_alert(req: AlertPrioritizationRequest):
         )
 
     return predict_strategy(req)
+
+
+@app.post("/v1/forecast-adherence", response_model=AdherenceForecastResponse, dependencies=[Depends(verify_ml_api_key)])
+def forecast_adherence(req: AdherenceForecastRequest):
+    """
+    Phase 21: Proactive 48-hour missed-dose risk forecaster using a calibrated logistic risk model.
+    Enables caregivers to intervene BEFORE doses are missed (e.g., refill depletion, worsening adherence trend,
+    elevated pain/poor sleep, polypharmacy burden, or weekend schedule disruption).
+    """
+    # Calibrated log-odds components (baseline log-odds = -2.15 -> ~10.4% base risk for stable patients)
+    drivers: List[tuple[str, str, float]] = []
+
+    adh_gap = max(0.0, (90.0 - req.adherenceRate7Day) / 100.0) * 3.1
+    if adh_gap > 0.05:
+        drivers.append(("adherence_7d", f"7-day adherence at {req.adherenceRate7Day:.0f}%", adh_gap))
+
+    trend_drop = max(0.0, -req.adherenceDelta / 100.0) * 2.4
+    if trend_drop > 0.05:
+        drivers.append(("adherence_delta", f"Declining adherence trend ({req.adherenceDelta:+.0f}% vs 30d)", trend_drop))
+
+    missed_72h = min(req.missedDosesLast72h, 6) * 0.55
+    if missed_72h > 0.0:
+        drivers.append(("missed_72h", f"{req.missedDosesLast72h} missed dose(s) in last 72h", missed_72h))
+
+    pain_term = max(0.0, (req.recentPainLevel - 3.0) / 7.0) * 1.15
+    if pain_term > 0.05:
+        drivers.append(("pain", f"Recent elevated pain ({req.recentPainLevel:.0f}/10)", pain_term))
+
+    sleep_mood = (min(req.poorSleepDays7d, 5) * 0.22) + (min(req.poorMoodDays7d, 5) * 0.25)
+    if sleep_mood > 0.05:
+        drivers.append(("wellness", f"Poor sleep/mood days ({req.poorSleepDays7d + req.poorMoodDays7d} in 7d)", sleep_mood))
+
+    poly_term = max(0, req.activeMedicationCount - 4) * 0.16
+    if poly_term > 0.05:
+        drivers.append(("polypharmacy", f"Polypharmacy burden ({req.activeMedicationCount} active meds)", poly_term))
+
+    refill_term = 0.0
+    if req.minDaysUntilRefill is not None:
+        if req.minDaysUntilRefill <= 2:
+            refill_term = 1.65
+            drivers.append(("refill", f"Medication supply runs out in {req.minDaysUntilRefill} day(s)", refill_term))
+        elif req.minDaysUntilRefill <= 5:
+            refill_term = 0.70
+            drivers.append(("refill", f"Low pill supply ({req.minDaysUntilRefill} days left)", refill_term))
+
+    weekend_term = 0.25 if req.isWeekend else 0.0
+    if weekend_term > 0:
+        drivers.append(("weekend", "Weekend routine disruption risk", weekend_term))
+
+    logit = -2.15 + adh_gap + trend_drop + missed_72h + pain_term + sleep_mood + poly_term + refill_term + weekend_term
+    prob = float(1.0 / (1.0 + np.exp(-max(-20.0, min(20.0, logit)))))
+    prob = round(prob, 4)
+
+    if prob >= 0.65:
+        level: Literal["LOW", "MODERATE", "HIGH"] = "HIGH"
+        action = "Proactively check in with patient today, confirm pill organizer supply, and verify upcoming evening/morning doses."
+    elif prob >= 0.35:
+        level = "MODERATE"
+        action = "Send a gentle check-in reminder and review any low-supply medications before the next 48 hours."
+    else:
+        level = "LOW"
+        action = "Routine adherence trajectory looks stable — no extra caregiver intervention needed."
+
+    drivers.sort(key=lambda d: d[2], reverse=True)
+    top_drivers = [
+        {"factor": k, "label": lbl, "weight": round(w, 3)}
+        for k, lbl, w in drivers[:3]
+    ]
+
+    return AdherenceForecastResponse(
+        risk_probability=prob,
+        risk_level=level,
+        top_drivers=top_drivers,
+        recommended_action=action,
+    )
 
 
 _FEEDBACK_TO_CLASS = {

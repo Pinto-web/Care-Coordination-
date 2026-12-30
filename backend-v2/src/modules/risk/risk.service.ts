@@ -1,9 +1,10 @@
 import { getDb } from '../../db';
-import { adherenceLogs, medications, wellnessCheckins, riskAssessments, caregiverAlerts, users } from '../../db/schema';
-import { eq, and, gte, lte, asc } from 'drizzle-orm';
+import { adherenceLogs, medications, medicationTimeSlots, wellnessCheckins, riskAssessments, caregiverAlerts, users } from '../../db/schema';
+import { eq, and, gte, lte, asc, inArray } from 'drizzle-orm';
 import { evaluateRisk } from '@medcare/care-engine';
 import type { AdherenceLogInput, MedicationInput } from '@medcare/care-engine';
-import { getLocalClock, shiftDateStr } from '../../shared/timezone';
+import { env } from '../../config/env';
+import { getLocalClock, shiftDateStr, weekdayShort } from '../../shared/timezone';
 
 export const riskService = {
   async assess(patientUsername: string, dateOverride?: string) {
@@ -437,6 +438,204 @@ export const riskService = {
         latestVitals,
       },
       points,
+    };
+  },
+
+  /**
+   * Phase 21: Proactive Refill Run-Out & 48-Hour Non-Adherence Forecast.
+   */
+  async getForecast(patientUsername: string) {
+    const targetPatient = patientUsername.trim().toLowerCase();
+    const db = getDb();
+
+    const [patientRow] = await db
+      .select({ timezone: users.timezone })
+      .from(users)
+      .where(eq(users.patientUsername, targetPatient))
+      .limit(1);
+
+    const clock = getLocalClock(new Date(), patientRow?.timezone);
+    const today = clock.dateStr;
+    const cutoff7d = shiftDateStr(today, -6);
+    const cutoff30d = shiftDateStr(today, -29);
+    const cutoff72h = shiftDateStr(today, -2);
+    const dayShort = weekdayShort(today);
+    const isWeekend = dayShort === 'Sat' || dayShort === 'Sun';
+
+    const [activeMeds, logs30d, checkins7d] = await Promise.all([
+      db
+        .select()
+        .from(medications)
+        .where(and(eq(medications.patientUsername, targetPatient), eq(medications.active, true))),
+      db
+        .select({ date: adherenceLogs.date, status: adherenceLogs.status })
+        .from(adherenceLogs)
+        .where(and(
+          eq(adherenceLogs.patientUsername, targetPatient),
+          gte(adherenceLogs.date, cutoff30d),
+          lte(adherenceLogs.date, today),
+        )),
+      db
+        .select()
+        .from(wellnessCheckins)
+        .where(and(
+          eq(wellnessCheckins.patientUsername, targetPatient),
+          gte(wellnessCheckins.date, cutoff7d),
+          lte(wellnessCheckins.date, today),
+        )),
+    ]);
+
+    const medIds = activeMeds.map((m) => m.id);
+    const slots = medIds.length > 0
+      ? await db.select().from(medicationTimeSlots).where(inArray(medicationTimeSlots.medicationId, medIds))
+      : [];
+    const slotCounts = new Map<string, number>();
+    for (const s of slots) slotCounts.set(s.medicationId, (slotCounts.get(s.medicationId) ?? 0) + 1);
+
+    const refillForecast = activeMeds
+      .map((m) => {
+        const pillsRemaining = m.pillsRemaining ?? 0;
+        const dailyDoses = Math.max(1, slotCounts.get(m.id) ?? 1);
+        const daysUntilRunOut = Math.floor(pillsRemaining / dailyDoses);
+        const urgency: 'CRITICAL' | 'SOON' | 'OK' =
+          daysUntilRunOut <= 3 ? 'CRITICAL' : daysUntilRunOut <= 7 ? 'SOON' : 'OK';
+        return {
+          medicationId: m.id,
+          name: m.name,
+          dosage: m.dosage,
+          pillsRemaining,
+          dailyDoses,
+          daysUntilRunOut,
+          estimatedRunOutDate: shiftDateStr(today, daysUntilRunOut),
+          urgency,
+        };
+      })
+      .sort((a, b) => a.daysUntilRunOut - b.daysUntilRunOut);
+
+    const logs7d = logs30d.filter((l) => l.date >= cutoff7d);
+    const taken7 = logs7d.filter((l) => l.status === 'taken').length;
+    const missed7 = logs7d.filter((l) => l.status === 'missed').length;
+    const adherenceRate7Day = taken7 + missed7 > 0 ? Math.round((taken7 / (taken7 + missed7)) * 100) : 100;
+
+    const taken30 = logs30d.filter((l) => l.status === 'taken').length;
+    const missed30 = logs30d.filter((l) => l.status === 'missed').length;
+    const adherenceRate30Day = taken30 + missed30 > 0 ? Math.round((taken30 / (taken30 + missed30)) * 100) : adherenceRate7Day;
+    const adherenceDelta = adherenceRate7Day - adherenceRate30Day;
+    const missedDosesLast72h = logs7d.filter((l) => l.status === 'missed' && l.date >= cutoff72h).length;
+
+    const sortedCheckins = [...checkins7d].sort((a, b) => b.date.localeCompare(a.date));
+    const recentPainLevel = sortedCheckins[0]?.painLevel ?? 0;
+    const poorSleepDays7d = checkins7d.filter((c) => c.sleepQuality === 'Poor').length;
+    const poorMoodDays7d = checkins7d.filter((c) => c.mood === 'Poor').length;
+    const minDaysUntilRefill = refillForecast.length > 0 ? refillForecast[0]!.daysUntilRunOut : null;
+
+    // Local calibrated fallback (identical formula to ml-service /v1/forecast-adherence)
+    const computeLocalForecast = () => {
+      const drivers: Array<{ factor: string; label: string; weight: number }> = [];
+      const adhGap = Math.max(0, (90 - adherenceRate7Day) / 100) * 3.1;
+      if (adhGap > 0.05) drivers.push({ factor: 'adherence_7d', label: `7-day adherence at ${adherenceRate7Day}%`, weight: Number(adhGap.toFixed(3)) });
+      const trendDrop = Math.max(0, -adherenceDelta / 100) * 2.4;
+      if (trendDrop > 0.05) drivers.push({ factor: 'adherence_delta', label: `Declining adherence (${adherenceDelta >= 0 ? '+' : ''}${adherenceDelta}% vs 30d)`, weight: Number(trendDrop.toFixed(3)) });
+      const missed72 = Math.min(missedDosesLast72h, 6) * 0.55;
+      if (missed72 > 0) drivers.push({ factor: 'missed_72h', label: `${missedDosesLast72h} missed dose(s) in last 72h`, weight: Number(missed72.toFixed(3)) });
+      const painTerm = Math.max(0, (recentPainLevel - 3) / 7) * 1.15;
+      if (painTerm > 0.05) drivers.push({ factor: 'pain', label: `Recent elevated pain (${recentPainLevel}/10)`, weight: Number(painTerm.toFixed(3)) });
+      const sleepMood = Math.min(poorSleepDays7d, 5) * 0.22 + Math.min(poorMoodDays7d, 5) * 0.25;
+      if (sleepMood > 0.05) drivers.push({ factor: 'wellness', label: `Poor sleep/mood days (${poorSleepDays7d + poorMoodDays7d} in 7d)`, weight: Number(sleepMood.toFixed(3)) });
+      const polyTerm = Math.max(0, activeMeds.length - 4) * 0.16;
+      if (polyTerm > 0.05) drivers.push({ factor: 'polypharmacy', label: `Polypharmacy (${activeMeds.length} active meds)`, weight: Number(polyTerm.toFixed(3)) });
+      let refillTerm = 0;
+      if (minDaysUntilRefill !== null) {
+        if (minDaysUntilRefill <= 2) {
+          refillTerm = 1.65;
+          drivers.push({ factor: 'refill', label: `Supply runs out in ${minDaysUntilRefill} day(s)`, weight: 1.65 });
+        } else if (minDaysUntilRefill <= 5) {
+          refillTerm = 0.7;
+          drivers.push({ factor: 'refill', label: `Low pill supply (${minDaysUntilRefill} days left)`, weight: 0.7 });
+        }
+      }
+      const weekendTerm = isWeekend ? 0.25 : 0;
+      if (weekendTerm > 0) drivers.push({ factor: 'weekend', label: 'Weekend routine disruption risk', weight: 0.25 });
+
+      const logit = -2.15 + adhGap + trendDrop + missed72 + painTerm + sleepMood + polyTerm + refillTerm + weekendTerm;
+      const prob = Number((1 / (1 + Math.exp(-Math.max(-20, Math.min(20, logit))))).toFixed(4));
+      const riskLevel: 'LOW' | 'MODERATE' | 'HIGH' = prob >= 0.65 ? 'HIGH' : prob >= 0.35 ? 'MODERATE' : 'LOW';
+      const recommendedAction =
+        riskLevel === 'HIGH'
+          ? 'Proactively check in with patient today, confirm pill organizer supply, and verify upcoming doses.'
+          : riskLevel === 'MODERATE'
+            ? 'Send a gentle check-in reminder and review low-supply medications before the next 48 hours.'
+            : 'Routine adherence trajectory looks stable — no extra caregiver intervention needed.';
+      drivers.sort((a, b) => b.weight - a.weight);
+      return {
+        riskProbability: prob,
+        riskLevel,
+        horizonHours: 48,
+        source: 'local-fallback' as const,
+        topDrivers: drivers.slice(0, 3),
+        recommendedAction,
+      };
+    };
+
+    let adherenceRisk48h: {
+      riskProbability: number;
+      riskLevel: 'LOW' | 'MODERATE' | 'HIGH';
+      horizonHours: number;
+      source: 'ml-service' | 'local-fallback';
+      topDrivers: Array<{ factor: string; label: string; weight: number }>;
+      recommendedAction: string;
+    } = computeLocalForecast();
+
+    if (env.ML_SERVICE_URL && env.NODE_ENV !== 'test') {
+      try {
+        const res = await fetch(`${env.ML_SERVICE_URL}/v1/forecast-adherence`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(env.ML_API_KEY ? { 'X-ML-Api-Key': env.ML_API_KEY } : {}),
+          },
+          signal: AbortSignal.timeout(env.ML_SERVICE_TIMEOUT_MS),
+          body: JSON.stringify({
+            patientUsername: targetPatient,
+            adherenceRate7Day,
+            adherenceDelta,
+            missedDosesLast72h,
+            recentPainLevel,
+            poorSleepDays7d,
+            poorMoodDays7d,
+            isWeekend,
+            activeMedicationCount: activeMeds.length,
+            minDaysUntilRefill,
+          }),
+        });
+        if (res.ok) {
+          const ml = (await res.json()) as {
+            risk_probability: number;
+            risk_level: 'LOW' | 'MODERATE' | 'HIGH';
+            horizon_hours?: number;
+            top_drivers?: Array<{ factor: string; label: string; weight: number }>;
+            recommended_action: string;
+          };
+          adherenceRisk48h = {
+            riskProbability: ml.risk_probability,
+            riskLevel: ml.risk_level,
+            horizonHours: ml.horizon_hours ?? 48,
+            source: 'ml-service',
+            topDrivers: ml.top_drivers ?? [],
+            recommendedAction: ml.recommended_action,
+          };
+        }
+      } catch {
+        // Keep calibrated local fallback
+      }
+    }
+
+    return {
+      patientUsername: targetPatient,
+      asOfDate: today,
+      refillForecast,
+      urgentRefillsCount: refillForecast.filter((r) => r.urgency !== 'OK').length,
+      adherenceRisk48h,
     };
   },
 };

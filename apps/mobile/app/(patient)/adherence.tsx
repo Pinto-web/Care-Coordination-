@@ -6,6 +6,7 @@ import { useAdherence } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
 import { VitalsTrendsCard } from '../../src/components/VitalsTrendsCard';
 import { VisitSummaryButton } from '../../src/components/VisitSummaryButton';
+import { ProactiveForecastCard } from '../../src/components/ProactiveForecastCard';
 
 export default function AdherenceScreen() {
   const { colors: Colors } = useTheme();
@@ -52,8 +53,9 @@ export default function AdherenceScreen() {
           </View>
         </View>
 
-        {/* Printable / Shareable Doctor Visit Summary & 7d/14d/30d Vitals Trends (Phase 20) */}
+        {/* Printable / Shareable Doctor Visit Summary, 48h Forecast & 7d/14d/30d Vitals Trends (Phase 20–21) */}
         {pUsername ? <VisitSummaryButton patientUsername={pUsername} label="🩺 Print / Share Doctor Visit Sheet" /> : null}
+        {pUsername ? <ProactiveForecastCard patientUsername={pUsername} /> : null}
         {pUsername ? <VitalsTrendsCard patientUsername={pUsername} /> : null}
 
         {/* 7-Day Chart */}

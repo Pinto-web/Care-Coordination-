@@ -1035,6 +1035,151 @@ export const useFetchVisitSummary = () =>
       api.get<VisitSummaryResponse>('/records/visit-summary', { params: { patientUsername } }).then(r => r.data),
   });
 
+// ─── Phase 21: Claiming, Handoffs, Proactive Forecast, Safety Queue & Label Parser ──
+
+export const useClaimAlert = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, note }: { id: string; note?: string }) =>
+      api.post(`/caregiver/alerts/${encodeURIComponent(id)}/claim`, { note }).then(r => r.data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['caregiver-alerts'] });
+      qc.invalidateQueries({ queryKey: ['caregiver-patient-detail'] });
+    },
+  });
+};
+
+export interface CareHandoffItem {
+  id: string;
+  patientUsername: string;
+  authorName: string;
+  authorRole: string;
+  message: string;
+  createdAt: string;
+}
+
+export const useCareHandoffs = (patientUsername?: string) =>
+  useQuery<CareHandoffItem[]>({
+    queryKey: ['care-handoffs', patientUsername],
+    queryFn: () => api.get('/caregiver/handoffs', { params: { patientUsername } }).then(r => r.data),
+    enabled: !!patientUsername,
+  });
+
+export const usePostCareHandoff = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (data: { patientUsername: string; message: string }) =>
+      api.post('/caregiver/handoffs', data).then(r => r.data),
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ['care-handoffs', vars.patientUsername] });
+    },
+  });
+};
+
+export interface RiskForecastResponse {
+  patientUsername: string;
+  asOfDate: string;
+  urgentRefillsCount: number;
+  refillForecast: Array<{
+    medicationId: string;
+    name: string;
+    dosage: string;
+    pillsRemaining: number;
+    dailyDoses: number;
+    daysUntilRunOut: number;
+    estimatedRunOutDate: string;
+    urgency: 'CRITICAL' | 'SOON' | 'OK';
+  }>;
+  adherenceRisk48h: {
+    riskProbability: number;
+    riskLevel: 'LOW' | 'MODERATE' | 'HIGH';
+    horizonHours: number;
+    source: 'ml-service' | 'local-fallback';
+    topDrivers: Array<{ factor: string; label: string; weight: number }>;
+    recommendedAction: string;
+  };
+}
+
+export const useRiskForecast = (patientUsername?: string) =>
+  useQuery<RiskForecastResponse>({
+    queryKey: ['risk-forecast', patientUsername],
+    queryFn: () => api.get('/risk/forecast', { params: { patientUsername } }).then(r => r.data),
+    enabled: !!patientUsername,
+    staleTime: 30_000,
+  });
+
+export interface DoctorSafetyQueueItem {
+  patientId: string;
+  patientName: string;
+  patientUsername: string;
+  age?: number | null;
+  egfr?: number | null;
+  activeMedicationCount: number;
+  polypharmacy: boolean;
+  priorityScore: number;
+  flags: string[];
+  unreviewedOtcMedications: Array<{
+    id: string;
+    name: string;
+    dosage: string;
+    prescribedByDoctor: string;
+    createdAt: string;
+  }>;
+  safetyWarnings: Array<{
+    medicationId: string;
+    medicationName: string;
+    type: string;
+    severity: string;
+    summary: string;
+  }>;
+}
+
+export const useDoctorSafetyQueue = (enabled = true) =>
+  useQuery<{ totalFlagged: number; items: DoctorSafetyQueueItem[] }>({
+    queryKey: ['doctor-safety-queue'],
+    queryFn: () => api.get('/hospital/safety-queue').then(r => r.data),
+    enabled,
+    staleTime: 30_000,
+  });
+
+export const useVerifyMedication = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, note }: { id: string; note?: string }) =>
+      api.post(`/medications/${encodeURIComponent(id)}/verify`, { note }).then(r => r.data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['doctor-safety-queue'] });
+      qc.invalidateQueries({ queryKey: ['medications'] });
+      qc.invalidateQueries({ queryKey: ['patient-dossier'] });
+    },
+  });
+};
+
+export interface ParseLabelResponse {
+  parsed: {
+    medicationName: string;
+    dosage: string;
+    timeSlots: Array<{ slot: 'Morning' | 'Afternoon' | 'Evening' | 'Night'; time: string }>;
+    mealRelation: 'Before Meal' | 'After Meal' | 'With Meal' | 'Empty Stomach' | 'Anytime';
+    pillsCount: number | null;
+    confidence: 'high' | 'medium' | 'low';
+    rawTokensDetected: string[];
+  };
+  safety: {
+    hasHighSeverity: boolean;
+    warnings: DrugInteractionWarning[];
+    normalizedDrug?: { genericIngredients?: string[] };
+    caregiverBlocked?: boolean;
+    requiresOverrideReason?: boolean;
+  } | null;
+}
+
+export const useParseMedicationLabel = () =>
+  useMutation({
+    mutationFn: (data: { patientUsername: string; labelText: string }) =>
+      api.post<ParseLabelResponse>('/medications/parse-label', data).then(r => r.data),
+  });
+
 export const useChangePassword = () =>
   useMutation({
     mutationFn: (data: { currentPassword: string; newPassword: string }) =>

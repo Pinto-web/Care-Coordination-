@@ -1,9 +1,9 @@
 import React from 'react';
-import { View, Text, StyleSheet, FlatList, ActivityIndicator, RefreshControl, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, FlatList, ActivityIndicator, RefreshControl, TouchableOpacity, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { useAuthStore } from '../../src/store/auth.store';
-import { useMyPatients } from '../../src/api/hooks';
+import { useMyPatients, useDoctorSafetyQueue, useVerifyMedication } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
 
 type Patient = {
@@ -18,6 +18,21 @@ export default function DoctorPatientsScreen() {
   const router = useRouter();
   const { user } = useAuthStore();
   const { data: patients, isLoading, refetch, isRefetching } = useMyPatients(user?.email);
+  const { data: safetyQueue, refetch: refetchQueue } = useDoctorSafetyQueue(user?.role === 'doctor');
+  const verifyMed = useVerifyMedication();
+
+  const onRefresh = async () => {
+    await Promise.all([refetch(), refetchQueue()]);
+  };
+
+  const handleVerifyOtc = async (medId: string, medName: string) => {
+    try {
+      await verifyMed.mutateAsync({ id: medId, note: 'Reviewed in Safety Queue' });
+      Alert.alert('✅ Medication Verified', `${medName} marked as doctor-reviewed.`);
+    } catch {
+      Alert.alert('Error', 'Could not verify medication.');
+    }
+  };
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -32,7 +47,41 @@ export default function DoctorPatientsScreen() {
           data={(patients ?? []) as Patient[]}
           keyExtractor={item => item.id}
           contentContainerStyle={styles.list}
-          refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { void refetch(); }} tintColor={Colors.blue} colors={[Colors.blue]} progressBackgroundColor={Colors.card} />}
+          refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { void onRefresh(); }} tintColor={Colors.blue} colors={[Colors.blue]} progressBackgroundColor={Colors.card} />}
+          ListHeaderComponent={
+            safetyQueue && safetyQueue.totalFlagged > 0 ? (
+              <View style={styles.queueCard}>
+                <Text style={styles.queueTitle}>🛡️ Safety & Deprescribing Queue ({safetyQueue.totalFlagged})</Text>
+                <Text style={styles.queueSub}>Assigned patients with unreviewed OTCs, polypharmacy, or clinical safety alerts</Text>
+                {safetyQueue.items.slice(0, 5).map((q) => (
+                  <View key={q.patientId} style={styles.queueRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.queuePatName}>{q.patientName} (@{q.patientUsername})</Text>
+                      <Text style={styles.queueFlags}>{q.flags.join(' • ')}</Text>
+                      {q.unreviewedOtcMedications.map((m) => (
+                        <View key={m.id} style={styles.otcRow}>
+                          <Text style={styles.otcLabel}>OTC: {m.name} {m.dosage}</Text>
+                          <TouchableOpacity
+                            style={styles.verifyBtn}
+                            disabled={verifyMed.isPending}
+                            onPress={() => { void handleVerifyOtc(m.id, m.name); }}
+                          >
+                            <Text style={styles.verifyBtnText}>✓ Verify</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ))}
+                    </View>
+                    <TouchableOpacity
+                      style={styles.reviewBtn}
+                      onPress={() => router.push(`/(doctor)/patient/${encodeURIComponent(q.patientUsername)}` as never)}
+                    >
+                      <Text style={styles.reviewBtnText}>Review ›</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            ) : undefined
+          }
           ListEmptyComponent={() => (
             <View style={styles.emptyCard}>
               <Text style={styles.emptyEmoji}>👥</Text>
@@ -103,6 +152,18 @@ const createStyles = (Colors: ThemeColors) => StyleSheet.create({
   medChip: { backgroundColor: Colors.blueLight, paddingHorizontal: 8, paddingVertical: 3, borderRadius: Radius.full },
   medChipText: { fontSize: FontSize.xs, color: Colors.blueDark, fontWeight: '600' },
   dossierLink: { fontSize: FontSize.xs, color: Colors.blueDark, fontWeight: '700', marginTop: Spacing.sm, textAlign: 'right' },
+  queueCard: { backgroundColor: Colors.highBg, borderRadius: Radius.lg, borderWidth: 1, borderColor: Colors.highText, padding: Spacing.md, marginBottom: Spacing.md, gap: 6 },
+  queueTitle: { fontSize: FontSize.sm, fontWeight: '800', color: Colors.highText },
+  queueSub: { fontSize: 11, color: Colors.textMuted, marginBottom: 4 },
+  queueRow: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.sm, backgroundColor: Colors.card, borderRadius: Radius.md, padding: Spacing.sm, borderWidth: 1, borderColor: Colors.border },
+  queuePatName: { fontSize: FontSize.xs, fontWeight: '800', color: Colors.textMain },
+  queueFlags: { fontSize: 11, color: Colors.highText, fontWeight: '700', marginTop: 2 },
+  otcRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 6, gap: 8 },
+  otcLabel: { fontSize: 11, color: Colors.textMain, fontWeight: '600', flex: 1 },
+  verifyBtn: { backgroundColor: Colors.teal, paddingHorizontal: 10, paddingVertical: 4, borderRadius: Radius.full },
+  verifyBtnText: { color: Colors.white, fontSize: 10, fontWeight: '800' },
+  reviewBtn: { backgroundColor: Colors.blueLight, paddingHorizontal: 10, paddingVertical: 6, borderRadius: Radius.full },
+  reviewBtnText: { color: Colors.blueDark, fontSize: 11, fontWeight: '800' },
   emptyCard: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: Spacing.xxl },
   emptyEmoji: { fontSize: 48, marginBottom: Spacing.md },
   emptyTitle: { fontSize: FontSize.lg, fontWeight: '700', color: Colors.textMain },

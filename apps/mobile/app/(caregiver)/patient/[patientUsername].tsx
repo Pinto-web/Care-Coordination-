@@ -16,6 +16,8 @@ import { AllergiesSection } from '../../../src/components/AllergiesSection';
 import { MlExplainBadge } from '../../../src/components/MlExplainBadge';
 import { VitalsTrendsCard } from '../../../src/components/VitalsTrendsCard';
 import { VisitSummaryButton } from '../../../src/components/VisitSummaryButton';
+import { ProactiveForecastCard } from '../../../src/components/ProactiveForecastCard';
+import { CareHandoffCard } from '../../../src/components/CareHandoffCard';
 import { CLINICAL_EVENT_LABELS } from '../../../src/utils/eventLabels';
 
 const FEEDBACK_TEXT: Record<FeedbackLabel, string> = {
@@ -296,9 +298,11 @@ export default function CaregiverPatientDetailScreen() {
           </Text>
         </TouchableOpacity>
 
-        {/* 1-Tap Visit Summary Sheet & Vitals/Adherence Trends (Phase 20) */}
+        {/* 1-Tap Visit Summary Sheet, Vitals/Adherence Trends, 48h Forecast & Shift Handoff (Phase 20–21) */}
         {username ? <VisitSummaryButton patientUsername={username} /> : null}
+        {username ? <ProactiveForecastCard patientUsername={username} /> : null}
         {username ? <VitalsTrendsCard patientUsername={username} /> : null}
+        {username ? <CareHandoffCard patientUsername={username} /> : null}
 
         {/* Today's Snapshot */}
         <Text style={styles.sectionTitle}>Today's Care Snapshot</Text>

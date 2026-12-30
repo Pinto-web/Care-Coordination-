@@ -12,11 +12,22 @@ import {
   checkInteractionsSchema, snoozeDoseSchema, skipDoseSchema,
 } from '../../shared/schemas/medication.schema';
 import { medicationRepository } from './medications.repository';
+import { parsePrescriptionLabel } from './labelParser';
+import { getDb } from '../../db';
+import { medications, users } from '../../db/schema';
+import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 
 const router = Router();
 
 const patientQuerySchema = z.object({ patientUsername: z.string().optional() });
+const parseLabelSchema = z.object({
+  patientUsername: z.string().trim().min(1).toLowerCase(),
+  labelText: z.string().trim().min(2, 'Label text is required').max(2000),
+});
+const verifyMedSchema = z.object({
+  note: z.string().trim().max(300).optional(),
+});
 
 // GET /api/v1/medications?patientUsername=john
 router.get('/', authenticate, validate(patientQuerySchema, 'query'), async (req: Request, res: Response, next: NextFunction) => {
@@ -26,6 +37,33 @@ router.get('/', authenticate, validate(patientQuerySchema, 'query'), async (req:
     await careCircleService.assertCanAccessPatient(req.user!, targetUsername);
     const meds = await medicationsService.getMedications(targetUsername);
     res.json(meds);
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/medications/parse-label — Phase 21 prescription/bottle label OCR text parser + live safety pre-check
+router.post('/parse-label', authenticate, validate(parseLabelSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { patientUsername, labelText } = req.body as { patientUsername: string; labelText: string };
+    await careCircleService.assertCanAccessPatient(req.user!, patientUsername);
+
+    const parsed = parsePrescriptionLabel(labelText);
+    let safety = null;
+    if (parsed.medicationName.length >= 2) {
+      const check = await medicationsService.checkInteractions(
+        patientUsername,
+        parsed.medicationName,
+        parsed.timeSlots,
+        parsed.dosage,
+      );
+      const isCaregiver = req.user!.role === 'caregiver';
+      safety = {
+        ...check,
+        caregiverBlocked: isCaregiver && check.hasHighSeverity,
+        requiresOverrideReason: !isCaregiver && check.hasHighSeverity,
+      };
+    }
+
+    res.json({ parsed, safety });
   } catch (err) { next(err); }
 });
 
@@ -252,6 +290,40 @@ router.post('/:id/skip', authenticate, validateUuidParam(), validate(skipDoseSch
       medicationName: existing.name, slot: req.body.slot, reason: result.reason,
     });
     res.json(result);
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/medications/:id/verify — Phase 21: Doctor verifies a caregiver OTC or flagged medication
+router.post('/:id/verify', authenticate, authorize('doctor'), validateUuidParam(), validate(verifyMedSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const existing = await medicationRepository.findById(req.params['id'] as string);
+    if (!existing || !existing.active) { res.status(404).json({ error: 'Medication not found.' }); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, existing.patientUsername);
+
+    const db = getDb();
+    const [doc] = await db.select({ name: users.name }).from(users).where(eq(users.id, req.user!.userId)).limit(1);
+    const reviewer = doc?.name ? `Dr. ${doc.name}` : req.user!.email;
+    const note = (req.body.note as string | undefined)?.trim();
+
+    const [updated] = await db
+      .update(medications)
+      .set({
+        doctorReviewedAt: new Date(),
+        doctorReviewedBy: reviewer,
+        ...(note ? { overrideReason: existing.overrideReason ? `${existing.overrideReason} | Verified: ${note}` : `Verified: ${note}` } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(medications.id, existing.id))
+      .returning();
+
+    await recordClinicalEvent(
+      existing.patientUsername,
+      'MEDICATION_DOCTOR_VERIFIED',
+      { role: req.user!.role, id: req.user!.userId },
+      { medicationId: existing.id, medicationName: existing.name, reviewer, note },
+    );
+    await recordAuditLog({ action: 'MEDICATION_VERIFIED', resourceType: 'medication', resourceId: existing.id, req });
+    res.json({ success: true, medication: updated });
   } catch (err) { next(err); }
 });
 
