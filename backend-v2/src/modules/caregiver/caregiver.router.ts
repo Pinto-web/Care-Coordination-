@@ -1,17 +1,19 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { getDb } from '../../db';
 import {
-  caregiverAlerts, alertFeedback, careHandoffs, users, adherenceLogs,
+  caregiverAlerts, alertFeedback, careHandoffs, safeCheckins, users, careLinks,
+  patientDoctorAssignments, medications, medicationTimeSlots, adherenceLogs,
   wellnessCheckins, riskAssessments, clinicalEvents,
 } from '../../db/schema';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { careCircleService } from '../care-circle/care-circle.service';
 import { recordClinicalEvent } from '../coordinator/coordinator.service';
+import { notificationsService } from '../notifications/notifications.service';
 import { authenticate, authorize } from '../../middleware/auth';
 import { validate } from '../../middleware/validate';
 import { validateUuidParam } from '../../middleware/validateUuid';
-import { getLocalClock } from '../../shared/timezone';
+import { getLocalClock, shiftDateStr } from '../../shared/timezone';
 import { env } from '../../config/env';
 import { recordAuditLog } from '../../shared/audit';
 import { acknowledgeAlertSchema, resolveAlertSchema, alertFeedbackSchema } from '../../shared/schemas/wellness.schema';
@@ -94,6 +96,176 @@ const claimAlertSchema = z.object({
 const createHandoffSchema = z.object({
   patientUsername: z.string().trim().min(1).toLowerCase(),
   message: z.string().trim().min(2, 'Handoff message is required').max(500),
+});
+
+const safeLocationSchema = z.object({
+  patientUsername: z.string().trim().min(1).toLowerCase().optional(),
+  label: z.string().trim().min(2, 'Location label is required').max(120),
+  latitude: z.number().min(-90).max(90).nullable().optional(),
+  longitude: z.number().min(-180).max(180).nullable().optional(),
+  accuracyMeters: z.number().min(0).max(50_000).nullable().optional(),
+  note: z.string().trim().max(300).optional(),
+});
+
+// GET /api/v1/caregiver/refill-list — Phase 23 Unified Refill Shopping List across all linked patients
+router.get('/refill-list', authenticate, authorize('caregiver', 'doctor'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const db = getDb();
+    let linkedPatients: Array<{ id: string; name: string; patientUsername: string | null; timezone: string }> = [];
+
+    if (req.user!.role === 'caregiver') {
+      const links = await db
+        .select({ patientId: careLinks.patientId })
+        .from(careLinks)
+        .where(eq(careLinks.caregiverId, req.user!.userId));
+      const ids = links.map((l) => l.patientId);
+      if (ids.length > 0) {
+        linkedPatients = await db
+          .select({ id: users.id, name: users.name, patientUsername: users.patientUsername, timezone: users.timezone })
+          .from(users)
+          .where(inArray(users.id, ids));
+      }
+    } else {
+      const docEmail = req.user!.email.toLowerCase();
+      const [allPats, assignments] = await Promise.all([
+        db
+          .select({ id: users.id, name: users.name, patientUsername: users.patientUsername, timezone: users.timezone, assignedDoctorEmail: users.assignedDoctorEmail })
+          .from(users)
+          .where(eq(users.role, 'patient')),
+        db
+          .select({ patientId: patientDoctorAssignments.patientId })
+          .from(patientDoctorAssignments)
+          .where(sql`lower(${patientDoctorAssignments.doctorEmail}) = ${docEmail}`),
+      ]);
+      const assignedSet = new Set(assignments.map((a) => a.patientId));
+      linkedPatients = allPats.filter(
+        (p) => assignedSet.has(p.id) || (p.assignedDoctorEmail ?? '').toLowerCase() === docEmail,
+      );
+    }
+
+    const validPatients = linkedPatients.filter((p) => !!p.patientUsername);
+    if (validPatients.length === 0) {
+      res.json({ totalItems: 0, criticalCount: 0, items: [] });
+      return;
+    }
+
+    const patByUsername = new Map(validPatients.map((p) => [p.patientUsername!.toLowerCase(), p]));
+    const usernames = [...patByUsername.keys()];
+
+    const activeMeds = await db
+      .select()
+      .from(medications)
+      .where(and(inArray(medications.patientUsername, usernames), eq(medications.active, true)));
+
+    const medIds = activeMeds.map((m) => m.id);
+    const allSlots = medIds.length > 0
+      ? await db.select().from(medicationTimeSlots).where(inArray(medicationTimeSlots.medicationId, medIds))
+      : [];
+    const slotCounts = new Map<string, number>();
+    for (const s of allSlots) slotCounts.set(s.medicationId, (slotCounts.get(s.medicationId) ?? 0) + 1);
+
+    const items = [];
+    for (const med of activeMeds) {
+      const pat = patByUsername.get(med.patientUsername.toLowerCase());
+      if (!pat) continue;
+      const pillsRemaining = med.pillsRemaining ?? 0;
+      const dailyDoses = Math.max(1, slotCounts.get(med.id) ?? 1);
+      const daysUntilRunOut = Math.floor(pillsRemaining / dailyDoses);
+      const threshold = med.refillThreshold ?? 7;
+
+      if (daysUntilRunOut > 10 && pillsRemaining > threshold) continue;
+
+      const urgency: 'CRITICAL' | 'SOON' | 'UPCOMING' =
+        daysUntilRunOut <= 3 ? 'CRITICAL' : daysUntilRunOut <= 7 ? 'SOON' : 'UPCOMING';
+      const today = getLocalClock(new Date(), pat.timezone).dateStr;
+
+      items.push({
+        medicationId: med.id,
+        patientUsername: med.patientUsername,
+        patientName: pat.name,
+        medicationName: med.name,
+        dosage: med.dosage,
+        pillsRemaining,
+        dailyDoses,
+        daysUntilRunOut,
+        estimatedRunOutDate: shiftDateStr(today, daysUntilRunOut),
+        suggestedRestockQty: Math.max(30, dailyDoses * 30),
+        urgency,
+      });
+    }
+
+    items.sort((a, b) => a.daysUntilRunOut - b.daysUntilRunOut || a.pillsRemaining - b.pillsRemaining);
+    res.json({
+      totalItems: items.length,
+      criticalCount: items.filter((i) => i.urgency === 'CRITICAL').length,
+      items,
+    });
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/caregiver/safe-location?patientUsername=john — Phase 23 non-emergency safe arrival history
+router.get('/safe-location', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role === 'hospital_admin') {
+      res.status(403).json({ error: 'Hospital admins do not have access to individual patient location check-ins.' });
+      return;
+    }
+    const { patientUsername } = req.query as { patientUsername?: string };
+    const target = (patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    if (!target) { res.json([]); return; }
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(safeCheckins)
+      .where(eq(safeCheckins.patientUsername, target))
+      .orderBy(desc(safeCheckins.createdAt))
+      .limit(20);
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/caregiver/safe-location — Phase 23 1-tap calm "I'm Safe Here" check-in (never red SOS)
+router.post('/safe-location', authenticate, authorize('patient', 'caregiver'), validate(safeLocationSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = req.body as z.infer<typeof safeLocationSchema>;
+    const target = (body.patientUsername || req.user!.patientUsername || '').trim().toLowerCase();
+    await careCircleService.assertCanAccessPatient(req.user!, target);
+
+    const db = getDb();
+    const [checkin] = await db
+      .insert(safeCheckins)
+      .values({
+        patientUsername: target,
+        sharedByUserId: req.user!.userId,
+        label: body.label,
+        latitude: body.latitude ?? null,
+        longitude: body.longitude ?? null,
+        accuracyMeters: body.accuracyMeters ?? null,
+        note: body.note ?? null,
+      })
+      .returning();
+
+    await recordClinicalEvent(
+      target,
+      'SAFE_LOCATION_SHARED',
+      { role: req.user!.role, id: req.user!.userId },
+      { checkinId: checkin!.id, label: body.label, hasCoords: body.latitude != null && body.longitude != null },
+    );
+
+    const { caregivers } = await notificationsService.recipientsForPatient(target);
+    if (caregivers.length > 0) {
+      await notificationsService.sendToUsers(caregivers, {
+        title: `📍 Safe check-in: ${target}`,
+        body: `${body.label}${body.note ? ` — ${body.note}` : ''}`,
+        channel: 'caregiver',
+        data: { type: 'SAFE_LOCATION', patient: target, checkinId: checkin!.id },
+      });
+    }
+
+    res.status(201).json({ success: true, checkin });
+  } catch (err) { next(err); }
 });
 
 // POST /api/v1/caregiver/alerts/:id/claim — Phase 21: Caregiver claims an alert ("I've got this")

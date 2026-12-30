@@ -15,7 +15,7 @@ import { medicationRepository } from './medications.repository';
 import { parsePrescriptionLabel } from './labelParser';
 import { notificationsService } from '../notifications/notifications.service';
 import { getDb } from '../../db';
-import { caregiverAlerts, medications, sideEffectReports, users } from '../../db/schema';
+import { caregiverAlerts, careHandoffs, medications, sideEffectReports, users } from '../../db/schema';
 import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 
@@ -501,6 +501,18 @@ router.post('/:id/refill', authenticate, authorize('doctor', 'caregiver', 'hospi
     if (!existing || !existing.active) { res.status(404).json({ error: 'Medication not found.' }); return; }
     await careCircleService.assertCanAccessPatient(req.user!, existing.patientUsername);
     const result = await medicationsService.refillMedication(existing.id, req.body.amount);
+    // Phase 23: Post automatic Care Circle handoff note so other caregivers see the refill was restocked
+    try {
+      const db = getDb();
+      const [actor] = await db.select({ name: users.name }).from(users).where(eq(users.id, req.user!.userId)).limit(1);
+      await db.insert(careHandoffs).values({
+        patientUsername: existing.patientUsername,
+        authorUserId: req.user!.userId,
+        authorName: actor?.name ?? req.user!.email,
+        authorRole: req.user!.role,
+        message: `Restocked ${existing.name} (${existing.dosage}) +${req.body.amount} pills`,
+      });
+    } catch { /* non-blocking handoff sync */ }
     res.json(result);
   } catch (err) { next(err); }
 });

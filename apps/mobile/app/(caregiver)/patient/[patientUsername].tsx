@@ -20,6 +20,7 @@ import { ProactiveForecastCard } from '../../../src/components/ProactiveForecast
 import { CareHandoffCard } from '../../../src/components/CareHandoffCard';
 import { MedicalIdCard } from '../../../src/components/MedicalIdCard';
 import { SideEffectSection } from '../../../src/components/SideEffectModal';
+import { CaregiverSafeLocationBanner } from '../../../src/components/SafeLocationCard';
 import { CLINICAL_EVENT_LABELS } from '../../../src/utils/eventLabels';
 
 const FEEDBACK_TEXT: Record<FeedbackLabel, string> = {
@@ -300,7 +301,8 @@ export default function CaregiverPatientDetailScreen() {
           </Text>
         </TouchableOpacity>
 
-        {/* 1-Tap Visit Summary Sheet, Vitals/Adherence Trends, 48h Forecast, Shift Handoff, Medical ID & Side Effects (Phase 20–22) */}
+        {/* 1-Tap Visit Summary Sheet, Safe Arrival, Vitals Trends, 48h Forecast, Shift Handoff, Medical ID & Side Effects */}
+        {username ? <CaregiverSafeLocationBanner patientUsername={username} /> : null}
         {username ? <VisitSummaryButton patientUsername={username} /> : null}
         {username ? <MedicalIdCard patientUsername={username} editable /> : null}
         {username ? <SideEffectSection patientUsername={username} /> : null}

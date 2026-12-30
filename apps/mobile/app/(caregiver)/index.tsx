@@ -7,6 +7,8 @@ import { useCaregiverStore } from '../../src/store/caregiver.store';
 import { useMedications, useAdherence, useWellness, useRiskAssessment } from '../../src/api/hooks';
 import { Colors, Spacing, Radius, FontSize, Shadow, useTheme, useThemedStyles, type ThemeColors } from '../../src/theme';
 import { LinkedPatientsPanel } from '../../src/components/CareCircle';
+import { RefillShoppingCard } from '../../src/components/RefillShoppingCard';
+import { CaregiverSafeLocationBanner } from '../../src/components/SafeLocationCard';
 
 export default function CaregiverDashboard() {
   const { colors: Colors } = useTheme();
@@ -50,6 +52,9 @@ export default function CaregiverDashboard() {
 
         <LinkedPatientsPanel selected={submitted} onSelect={setSubmitted} />
 
+        {/* Phase 23 — Unified Refill Shopping List across all linked parents */}
+        <RefillShoppingCard />
+
         {!submitted ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyEmoji}>👥</Text>
@@ -58,6 +63,9 @@ export default function CaregiverDashboard() {
           </View>
         ) : (
           <>
+            {/* Phase 23 — Latest calm Safe Arrival Check-In */}
+            <CaregiverSafeLocationBanner patientUsername={submitted} />
+
             {/* Drill-down to full Patient Detail & Timeline */}
             <TouchableOpacity
               style={styles.detailBanner}

@@ -132,6 +132,22 @@ export const careHandoffs = pgTable('care_handoffs', {
   patientCreatedIdx: index('care_handoffs_patient_created_idx').on(t.patientUsername, t.createdAt),
 }));
 
+// ─── Non-Emergency Safe Location Check-Ins (Phase 23) ─────────────────────────
+
+export const safeCheckins = pgTable('safe_checkins', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  patientUsername: text('patient_username').notNull(),
+  sharedByUserId: uuid('shared_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  label: text('label').notNull(),
+  latitude: doublePrecision('latitude'),
+  longitude: doublePrecision('longitude'),
+  accuracyMeters: real('accuracy_meters'),
+  note: text('note'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  patientCreatedIdx: index('safe_checkins_patient_created_idx').on(t.patientUsername, t.createdAt),
+}));
+
 // ─── Push Tokens (Expo) ───────────────────────────────────────────────────────
 
 export const pushTokens = pgTable('push_tokens', {

@@ -1289,6 +1289,81 @@ export const useReviewSideEffect = () => {
   });
 };
 
+// ─── Phase 23: Unified Refill Shopping List & Share Safe Location ────────────
+
+export interface RefillShoppingItem {
+  medicationId: string;
+  patientUsername: string;
+  patientName: string;
+  medicationName: string;
+  dosage: string;
+  pillsRemaining: number;
+  dailyDoses: number;
+  daysUntilRunOut: number;
+  estimatedRunOutDate: string;
+  suggestedRestockQty: number;
+  urgency: 'CRITICAL' | 'SOON' | 'UPCOMING';
+}
+
+export const useCaregiverRefillList = (enabled = true) =>
+  useQuery<{ totalItems: number; criticalCount: number; items: RefillShoppingItem[] }>({
+    queryKey: ['caregiver-refill-list'],
+    queryFn: () => api.get('/caregiver/refill-list').then(r => r.data),
+    enabled,
+    staleTime: 30_000,
+  });
+
+export const useQuickRestockMedication = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, amount }: { id: string; amount: number }) =>
+      api.post(`/medications/${encodeURIComponent(id)}/refill`, { amount }).then(r => r.data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['caregiver-refill-list'] });
+      qc.invalidateQueries({ queryKey: ['medications'] });
+      qc.invalidateQueries({ queryKey: ['risk-forecast'] });
+      qc.invalidateQueries({ queryKey: ['care-handoffs'] });
+    },
+  });
+};
+
+export interface SafeCheckinItem {
+  id: string;
+  patientUsername: string;
+  label: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  accuracyMeters?: number | null;
+  note?: string | null;
+  createdAt: string;
+}
+
+export const useSafeLocations = (patientUsername?: string) =>
+  useQuery<SafeCheckinItem[]>({
+    queryKey: ['safe-locations', patientUsername],
+    queryFn: () => api.get('/caregiver/safe-location', { params: { patientUsername } }).then(r => r.data),
+    enabled: !!patientUsername,
+    staleTime: 30_000,
+  });
+
+export const useShareSafeLocation = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (data: {
+      patientUsername?: string;
+      label: string;
+      latitude?: number | null;
+      longitude?: number | null;
+      accuracyMeters?: number | null;
+      note?: string;
+    }) => api.post('/caregiver/safe-location', data).then(r => r.data),
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ['safe-locations', vars.patientUsername] });
+      qc.invalidateQueries({ queryKey: ['safe-locations'] });
+    },
+  });
+};
+
 export const useChangePassword = () =>
   useMutation({
     mutationFn: (data: { currentPassword: string; newPassword: string }) =>

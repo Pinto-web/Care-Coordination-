@@ -16,6 +16,7 @@ import SyncStatus from '../../src/components/SyncStatus';
 import BottleScannerModal from '../../src/components/BottleScannerModal';
 import { PatientLinkCard } from '../../src/components/CareCircle';
 import { ThemeTogglePill } from '../../src/components/ThemeToggle';
+import { PatientSafeArrivalCard } from '../../src/components/SafeLocationCard';
 
 interface MedSlot {
   slot: string;
@@ -256,6 +257,9 @@ export default function PatientHomeScreen() {
         </View>
 
         <PatientLinkCard />
+
+        {/* Phase 23 — 1-Tap Non-Emergency Safe Arrival Check-In */}
+        {pUsername ? <PatientSafeArrivalCard patientUsername={pUsername} /> : null}
 
         {/* SOS — visually distinct and well separated from Take Now */}
         <View style={styles.sosSpacer}>
